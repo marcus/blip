@@ -22,17 +22,20 @@ import { bridgeFor, shimPath } from "./shim-path";
 import { openSync, writeSync, fsyncSync, closeSync } from "node:fs";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { mergeStickers, type StickerOverlay } from "./stickers";
 import { parseReadSnapshot, parseReadIntents, queueReadIntent, retryReadIntent, reconcileReadIntents,
-  type ReadSnapshot, type ReadIntents } from "./read-sync";
+  classifyReadSync, parseReadAction, settleReadAction, type ReadAction,
+  type ReadSnapshot, type ReadIntents, type ReadSyncNotice } from "./read-sync";
 
 const HOME = process.env.HOME ?? homedir();
 
 /** Watermark + toast dedupe. ~/.local/state is deliberate: never inside a repo. */
 export const STATE_PATH = `${HOME}/.local/state/blip/state.json`;
+/** The one read action running outside the poll (see startReadAction). */
+export const READ_ACTION_PATH = `${HOME}/.local/state/blip/read-action.json`;
 /** Handles whose inbound messages are allowed to raise a desktop toast. */
 export const ALLOWLIST_PATH = `${HOME}/.config/blip/allowlist.json`;
 /** Handles and phrases whose conversations Blip does not show at all. */
@@ -233,6 +236,9 @@ export interface BlipOutput {
   /** Whether anyone is logged in at the Mac's screen. "signed-out" means reads work and
    *  sends cannot. Absent on a failed poll and from a collector that predates it. */
   macSession?: MacSession;
+  /** Compact non-error notice when read updates are queued waiting on a locked
+   *  Mac or automatic retry. Hard bridge/permission failures stay in `error`. */
+  readSync?: ReadSyncNotice;
 }
 
 // ---------------------------------------------------------------- state I/O
@@ -2384,6 +2390,110 @@ export function runReadAction(args: string[], runner = spawnSync): { ok: boolean
   } catch { return { ok: false, error: "Mac read action could not start" }; }
 }
 
+/** How long a poll waits for a read action it just started. A normal action ends
+ *  in 1 to 3 s, so the poll that started it still reports the outcome. One that
+ *  has not ended by then is left running and a later poll picks it up, so a hung
+ *  imsg-read (180 s timeout) delays one poll by this much instead of three minutes. */
+export function readActionGraceMs(env = process.env): number {
+  const n = Number(env.BLIP_READ_GRACE_MS);
+  return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), 60000) : 5000;
+}
+
+/** A process's start time from /proc, or "" when it is gone (a zombie is gone).
+ *  Pid plus start time names one process; a pid alone gets recycled. */
+export function processStartTime(pid: number): string {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const f = stat.slice(stat.lastIndexOf(")") + 2).split(" "); // the name may hold spaces
+    return f[0] === "Z" || f[0] === "X" ? "" : f[19] ?? "";
+  } catch { return ""; }
+}
+
+const donePath = (path: string, token: string) => `${path}.${token}.done`;
+
+export function loadReadAction(path = READ_ACTION_PATH): ReadAction | null {
+  const read = (file: string) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return undefined; } };
+  const raw = read(path);
+  const marker = raw && typeof raw === "object" ? parseReadAction({ ...raw, done: undefined }) : null;
+  if (!marker) return null;
+  // Liveness BEFORE the result: a worker that reports and exits between the two
+  // looks is then "alive" or has its result, never "gone without reporting".
+  const alive = marker.pid ? processStartTime(marker.pid) === marker.pidStart : undefined;
+  const done = read(donePath(path, marker.token));
+  return (done && parseReadAction({ ...marker, done })) || { ...marker, ...(alive === undefined ? {} : { alive }) };
+}
+
+function writeAtomic(path: string, value: unknown): boolean {
+  const temp = `${path}.${process.pid}.tmp`;
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
+    renameSync(temp, path);
+    return true;
+  } catch {
+    try { unlinkSync(temp); } catch { /* temp may not exist */ }
+    return false;
+  }
+}
+
+export function saveReadAction(action: ReadAction, path = READ_ACTION_PATH): boolean {
+  return writeAtomic(path, action);
+}
+
+/** Remove the marker and every result file, orphans from replaced actions included. */
+export function clearReadAction(path = READ_ACTION_PATH): void {
+  try { unlinkSync(path); } catch { /* already gone */ }
+  try {
+    for (const name of readdirSync(dirname(path))) {
+      if (name.startsWith(`${basename(path)}.`) && name.endsWith(".done")) unlinkSync(join(dirname(path), name));
+    }
+  } catch { /* a leftover result file is never read: its token is gone */ }
+}
+
+/** Is an imsg-read worker still at work? */
+export function readActionRunning(path = READ_ACTION_PATH): boolean {
+  const action = loadReadAction(path);
+  return action !== null && !settleReadAction({}, action, Date.now()).settled;
+}
+
+/** Start imsg-read in its own process and return at once. The marker is written
+ *  FIRST (so a poll that sees it never starts a second action, which also keeps
+ *  Messages' process-global selection to one user), the worker reports into its own
+ *  result file when imsg-read ends, and only the collector turns that into state.json. */
+export function startReadAction(chat: string, unread: boolean, seen: string, attempts: number, args: string[], now = Date.now()): boolean {
+  clearReadAction();
+  const marker: ReadAction = { chat, unread, seen, attempts, token: randomUUID(), startedAt: now };
+  if (!saveReadAction(marker)) return false;
+  try {
+    const child = spawn(process.execPath, [import.meta.path, "--read-worker", marker.token, "--", ...args],
+      { detached: true, stdio: "ignore" });
+    child.on("error", () => { /* the deadline turns a worker that never ran into a retry */ });
+    child.unref();
+    const pidStart = child.pid ? processStartTime(child.pid) : "";
+    // Without this the marker still works, on the deadline alone.
+    if (pidStart) saveReadAction({ ...marker, pid: child.pid, pidStart });
+    return true;
+  } catch {
+    clearReadAction();
+    return false;
+  }
+}
+
+/** The worker half: run imsg-read (its 180 s timeout is its own), then report. */
+export function runReadWorker(token: string, args: string[]): number {
+  if (!["--all", "--unread", "--chat"].includes(args[0] ?? "")) return 2;
+  const result = runReadAction(args);
+  // A marker that was replaced or cleared while this ran belongs to someone else.
+  if (loadReadAction()?.token === token) {
+    writeAtomic(donePath(READ_ACTION_PATH, token), { ok: result.ok, error: result.error, at: Date.now() });
+  }
+  return 0;
+}
+
+function sleepMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /** The complete unread snapshot. It runs on EVERY poll, so it rides the persistent
  *  channel like `recent` does: one-shot it paid a Python start and a database open
  *  (~90 ms) on top of the query. A channel answer of 64 means the Mac's `serve`
@@ -2491,12 +2601,32 @@ export function collect(deep: boolean, markRead = false, readChat = "", seenTs =
       !saveState({ ...state, pendingReads })) {
     throw new Error("state write failed; read action was not queued");
   }
+  // Fold in a finished action BEFORE anything reads the queue. `base` is the state
+  // the result is saved into; the marker goes only after that save succeeded.
+  // Returns the action still outstanding, or null when the next one may start.
+  let syncError = "";
+  const settle = (base: BlipState): ReadAction | null => {
+    const action = loadReadAction();
+    if (!action) return null;
+    const r = settleReadAction(pendingReads, action, Date.now());
+    if (!r.settled) return action;
+    pendingReads = r.pending;
+    if (r.error) syncError = r.error;
+    if (!saveState({ ...base, pendingReads })) {
+      syncError = "read acknowledgement could not be saved; will verify again";
+      return action;
+    }
+    clearReadAction();
+    return null;
+  };
+  const outstanding = readPush === "off" ? null : settle(state);
   const remoteReads = fetchReadSnapshot();
   if (remoteReads) {
     // Per-chat expansion opens each conversation on the Mac (--chat brings
     // Messages forward). Only push_read=thread promises that; under `all` a
     // failed mark-all stays one bounded --all and the global read mark holds.
-    if (readPush === "thread") pendingReads = expandFailedMarkAll(pendingReads, remoteReads);
+    // A mark-all still running has attempts > 0 but has not failed.
+    if (readPush === "thread" && outstanding?.chat !== "*") pendingReads = expandFailedMarkAll(pendingReads, remoteReads);
     pendingReads = reconcileReadIntents(pendingReads, remoteReads);
   }
   // Per-chat catch-up. A single global oldest-unread cutoff made every poll
@@ -2785,46 +2915,50 @@ export function collect(deep: boolean, markRead = false, readChat = "", seenTs =
   };
   const persisted = saveState(nextState);
 
-  // Actions are synchronous and serialized with the collector, never detached.
-  // Process one due intent per run so a failed chat cannot starve the rest.
-  let syncError = "";
+  // The action itself runs in its own process (startReadAction), so one hung Mac
+  // call cannot stall polling. This collector is still the only writer of
+  // state.json: it persists the attempt BEFORE the action starts and folds the
+  // result in when it is done, here or on a later poll. One action at a time.
   if (persisted && readPush !== "off") {
-    // An attempted bulk action needs a complete snapshot before it can be
-    // expanded safely. Never repeat an unbounded --all, even after a restart.
-    const all = pendingReads["*"];
-    const candidates = all && all.attempts === 0 ? [["*", all] as const]
-      : Object.entries(pendingReads).filter(([chat]) => chat !== "*");
-    const due = candidates.filter(([, r]) => r.retryAt <= Date.now())
-      .sort((a, b) => a[1].retryAt - b[1].retryAt)[0];
-    if (due) {
-      const [chat, intent] = due;
-      // Persist the attempt before touching Messages. An interrupted --all
-      // must also resume as bounded per-chat work, never another --all.
-      pendingReads[chat] = retryReadIntent(intent, Date.now());
-      if (!saveState({ ...nextState, pendingReads })) {
-        syncError = "read attempt could not be saved; action was not started";
-      } else {
-        const result = chat === "*" ? runReadAction(["--all"])
-          : runReadAction([intent.unread ? "--unread" : "--chat", chat,
-            ...(!intent.unread && intent.seen ? ["--through", intent.seen] : [])]);
-        if (result.ok) delete pendingReads[chat];
-        else {
-          pendingReads[chat] = retryReadIntent(intent, Date.now(), result.error);
-          syncError = result.error;
+    if (!settle(nextState)) {
+      // An attempted bulk action needs a complete snapshot before it can be
+      // expanded safely. Never repeat an unbounded --all, even after a restart.
+      const all = pendingReads["*"];
+      const candidates = all && all.attempts === 0 ? [["*", all] as const]
+        : Object.entries(pendingReads).filter(([chat]) => chat !== "*");
+      const due = candidates.filter(([, r]) => r.retryAt <= Date.now())
+        .sort((a, b) => a[1].retryAt - b[1].retryAt)[0];
+      if (due) {
+        const [chat, intent] = due;
+        // Persist the attempt before touching Messages. An interrupted --all
+        // must also resume as bounded per-chat work, never another --all.
+        pendingReads[chat] = retryReadIntent(intent, Date.now());
+        if (!saveState({ ...nextState, pendingReads })) {
+          syncError = "read attempt could not be saved; action was not started";
+        } else {
+          const args = chat === "*" ? ["--all"]
+            : [intent.unread ? "--unread" : "--chat", chat,
+              ...(!intent.unread && intent.seen ? ["--through", intent.seen] : [])];
+          const started = Date.now();
+          if (!startReadAction(chat, intent.unread, intent.seen, pendingReads[chat]!.attempts, args, started)) {
+            syncError = "read action could not be started; will retry";
+          } else {
+            // Same-poll outcome for the common case; a slow one is picked up later.
+            const until = started + readActionGraceMs();
+            for (;;) {
+              if (!settle(nextState) || Date.now() >= until) break;
+              sleepMs(50);
+            }
+          }
         }
-        if (!saveState({ ...nextState, pendingReads })) syncError = "read acknowledgement could not be saved; will verify again";
       }
     }
   }
-  const remaining = Object.keys(pendingReads).length;
-  const warning = !persisted
-    ? "state write failed; notifications paused"
-    : syncError || (remaining ? (Object.values(pendingReads).find(r => r.error)?.error || `Read sync pending (${remaining}); retrying automatically`) :
-      !remoteReads ? "Read sync snapshot unavailable; update/check the Mac bridge" : "");
+  const syncStatus = classifyReadSync({ persisted, remoteReads, pendingReads, syncError });
   return {
     ok: true,
     online: true,
-    error: warning,
+    error: syncStatus.error,
     ts: producedAt,
     unread,
     unreadCounts: remoteReads ? exactCounts : undefined,
@@ -2844,10 +2978,14 @@ export function collect(deep: boolean, markRead = false, readChat = "", seenTs =
     readPush,
     // Cached for 20 s, so this is one probe in about four polls, not one per poll.
     macSession: checkMacSession(),
+    ...(syncStatus.notice ? { readSync: syncStatus.notice } : {}),
   };
 }
 
-if (import.meta.main) {
+if (import.meta.main && process.argv[2] === "--read-worker") {
+  const sep = process.argv.indexOf("--");
+  process.exit(runReadWorker(String(process.argv[3] ?? ""), sep > 0 ? process.argv.slice(sep + 1) : []));
+} else if (import.meta.main) {
   const deep = process.argv.includes("--deep");
   const markRead = process.argv.includes("--mark-read");
   const ri = process.argv.indexOf("--read");
@@ -2865,7 +3003,11 @@ if (import.meta.main) {
     if (act === "unread" && actTarget) unreadChat = unreadChat || actTarget;
     if (act === "read" && actTarget) readChat = readChat || actTarget;
     if (act && actTarget && act !== "unread" && act !== "read") {
-      const did = conversationAct(act, actTarget);
+      // The Mac takes one Messages action at a time. Waiting on a slow read here
+      // would stall this poll for the full 60 s and then fail anyway.
+      const did = readActionRunning()
+        ? { ok: false, error: "Messages is still working on a read update; try again shortly" }
+        : conversationAct(act, actTarget);
       if (!did.ok) actionError = did.error;
     }
     const out = collect(deep, markRead, readChat, seenTs, unreadChat, act === "read");

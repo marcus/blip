@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.8.0 — Read sync and Mac bridge fixes
+
+- Run read pushes in a separate worker so a slow Mac action leaves polling responsive (#171). Show queued updates as an expandable sidebar indicator (#168).
+- Wait for Messages to rebuild its window before pushing read state (#172). Wait for Messages to load a group chat before trying to send.
+- Prefer a fuller Contacts name when one card is a first-name match for the other card at the same number (#173).
+- Scale the window and sidebar bounds and pinned avatars with Omarchy's text size (#169).
+
 ## 2.7.0 — Messages-style interface
 
 - Remove the app's redundant status/version banner and outer padding. Add a
@@ -43,7 +50,7 @@
 - Send native replies to text and single pictures through the Mac
   (`replies=on`); see [replies](docs/replies.md).
 
-## Unreleased
+- Keep the selected bubble when arrow keys move the caret in the composer (#123).
 
 - Blip closes Find My after a shared-city lookup when it opened the app for that lookup.
 - **A send now follows what the conversation's own messages say, not the Mac's chat label (#165, Jason Alexander).** A

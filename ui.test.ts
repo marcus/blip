@@ -210,6 +210,21 @@ describe("QML safety invariants", () => {
     expect(scaleFontPx(10, 14, 11)).toBe(13);
   });
 
+  // Style.space() carries Omarchy's spacing scale, which tracks [font]
+  // base-size, so geometry written as a bare pixel literal silently stops
+  // following `omarchy display text size` while the text inside it grows.
+  test("window and sidebar geometry follow the Omarchy scale", () => {
+    expect(window).toContain("implicitWidth: Style.space(1040)");
+    expect(window).toContain("implicitHeight: Style.space(720)");
+    expect(window).toContain("minimumSize: Qt.size(Style.space(720), Style.space(480))");
+    // The restore guard has to move with the minimum, or a window saved at a
+    // small base-size is accepted below the minimum after scaling up.
+    expect(window).toContain("d.width >= win.minimumSize.width");
+    expect(window).toContain("d.height >= win.minimumSize.height");
+    expect(window).not.toContain("d.width >= 720");
+    expect(panel).toContain("property int sidebarWidth: Math.min(Style.space(340), Math.max(Style.space(260), width * 0.30))");
+  });
+
   test("message menu retains share sheet: URL on stdin, never argv", () => {
     expect(panel).toContain("function openShare(u, auto)");
     expect(panel).toContain("qrProc.write(u)");
@@ -992,13 +1007,14 @@ test("pinned avatars size through Layout hints, not width bindings", () => {
   const start = panel.indexOf("id: pinnedAvatar");
   expect(start).toBeGreaterThan(-1);
   const avatar = panel.slice(start, panel.indexOf("radius: width / 2", start));
-  expect(avatar).toContain("readonly property real avatarSize: Math.min(76, Math.max(56,");
+  expect(avatar).toContain(
+    "readonly property real avatarSize: Math.min(Style.space(76), Math.max(Style.space(56),");
   expect(avatar).toContain("implicitWidth: avatarSize");
   expect(avatar).toContain("implicitHeight: avatarSize");
   expect(avatar).toContain("Layout.preferredWidth: avatarSize");
   expect(avatar).not.toContain("pinnedGrid.width");
   expect(avatar).toContain("Layout.preferredHeight: avatarSize");
-  expect(avatar).not.toContain(" width: Math.min(88");
+  expect(avatar).not.toContain(" width: Math.min(");
 });
 
 // Drafts: text typed but not sent is kept per conversation across a thread
@@ -1339,5 +1355,18 @@ describe("a signed-out Mac is said before a send fails (reads work, sends cannot
     // macSignedOut starts with `online &&`; the offline block is `visible: !root.online`.
     expect(panel).toContain("visible: !root.online\n");
     expect(panel).toMatch(/macSignedOut: online &&/);
+  });
+});
+
+describe("pending read sync renders as a compact indicator instead of a red alert", () => {
+  test("BarWidget stores readSync separately from lastError and reports it in status", () => {
+    expect(widget).toContain("property var readSync: null");
+    expect(widget).toContain('read_sync=" + root.readSync.reason + "(" + root.readSync.pending + ")"');
+  });
+
+  test("BlipView renders a compact muted pill with tooltip and expandable detail", () => {
+    expect(panel).toContain('objectName: "blipReadSyncIndicator"');
+    expect(panel).toContain('objectName: "blipReadSyncDetail"');
+    expect(panel).toContain("onReadSyncChanged: if (!readSync) readSyncExpanded = false");
   });
 });

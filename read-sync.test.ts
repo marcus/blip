@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { expandFailedMarkAll } from "./collector";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { expandFailedMarkAll, processStartTime, readActionGraceMs } from "./collector";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { enqueueRefresh, parseReadSnapshot, parseReadIntents, queueReadIntent, reconcileReadIntents, retryReadIntent } from "./read-sync";
+import { classifyReadSync, enqueueRefresh, isScreenLockedError, parseReadSnapshot, parseReadIntents, queueReadIntent, reconcileReadIntents, retryReadIntent, settleReadAction, parseReadAction, READ_ACTION_DEADLINE_MS } from "./read-sync";
 
 const chat = "+15551234567";
 const old = "2026-09-01T10:00:00Z";
@@ -91,12 +91,15 @@ else:
 `;
   writeFileSync(join(home, "bin/imsg"), bridge, { mode: 0o755 });
   writeFileSync(join(home, "bin/imsg-read"), `#!/usr/bin/env python3
-import json,os,sys
+import json,os,sys,time
 home=os.environ['HOME']; args=sys.argv[1:]
 with open(home+'/actions.jsonl','a') as f: f.write(json.dumps(args)+'\\n')
+while json.load(open(home+'/control.json')).get('hang'): time.sleep(0.05)
 ctl=json.load(open(home+'/control.json'))
 if ctl.get('inspect_attempt'):
  with open(home+'/attempt.json','w') as f: json.dump(json.load(open(home+'/.local/state/blip/state.json'))['pendingReads'],f)
+if ctl.get('locked'):
+ print("imsg-read: the Mac's screen is locked, so System Events can reach no window; unlock it",file=sys.stderr); sys.exit(77)
 if ctl.get('fail'):
  print('imsg-read: Accessibility is not granted',file=sys.stderr); sys.exit(77)
 data=json.load(open(home+'/remote.json'))
@@ -109,10 +112,11 @@ print('verified')
 `, { mode: 0o755 });
   const statePath = join(home, ".local/state/blip/state.json");
   const state = () => JSON.parse(readFileSync(statePath, "utf8"));
+  const extraEnv: Record<string, string> = {};
   const run = (...args: string[]) => {
     // HOME isolates the shims; the runtime dir isolates the live accelerator.
     const result = spawnSync(process.execPath, [join(import.meta.dir, "collector.ts"), "--deep", ...args], {
-      encoding: "utf8", env: { ...process.env, HOME: home, XDG_RUNTIME_DIR: home }, timeout: 10000,
+      encoding: "utf8", env: { ...process.env, HOME: home, XDG_RUNTIME_DIR: home, ...extraEnv }, timeout: 10000,
     });
     expect(result.status).toBe(0);
     const out = JSON.parse(result.stdout);
@@ -120,7 +124,7 @@ print('verified')
     return out;
   };
   const actions = () => { try { return readFileSync(join(home, "actions.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
-  return { home, put, run, state, actions, save: (s: unknown) => writeFileSync(statePath, JSON.stringify(s)) };
+  return { home, put, run, state, actions, extraEnv, save: (s: unknown) => writeFileSync(statePath, JSON.stringify(s)) };
 }
 
 describe("collector read sync lifecycle", () => {
@@ -438,4 +442,283 @@ test("an interrupted bulk action resumes with a bounded read, never another all"
   expect(f.run().unread).toBe(0);
   expect(f.actions()).toEqual([["--chat", chat, "--through", old]]);
   expect(f.state().pendingReads).toEqual({});
+});
+
+describe("read sync status classification", () => {
+  const lockedErr = "imsg-read: the Mac's screen is locked, so System Events can reach no window; unlock it";
+  const snap = parseReadSnapshot(snapshot(0))!;
+
+  test("identifies screen-locked errors without conflating permission errors", () => {
+    expect(isScreenLockedError(lockedErr)).toBe(true);
+    expect(isScreenLockedError("the Mac's screen is locked")).toBe(true);
+    expect(isScreenLockedError("imsg-read: Accessibility is not granted")).toBe(false);
+    expect(isScreenLockedError("")).toBe(false);
+  });
+
+  test("classifies locked and queued states as compact notices while hard errors stay errors", () => {
+    expect(classifyReadSync({ persisted: true, remoteReads: snap, pendingReads: {}, syncError: "" }))
+      .toEqual({ error: "", notice: null });
+    expect(classifyReadSync({ persisted: false, remoteReads: snap, pendingReads: {}, syncError: "" }))
+      .toEqual({ error: "state write failed; notifications paused", notice: null });
+    expect(classifyReadSync({ persisted: true, remoteReads: null, pendingReads: {}, syncError: "" }))
+      .toEqual({ error: "Read sync snapshot unavailable; update/check the Mac bridge", notice: null });
+
+    const oneLocked = classifyReadSync({
+      persisted: true,
+      remoteReads: snap,
+      pendingReads: { [chat]: { unread: false, seen: old, attempts: 1, retryAt: 5000, error: lockedErr } },
+      syncError: lockedErr,
+    });
+    expect(oneLocked.error).toBe("");
+    expect(oneLocked.notice?.reason).toBe("locked");
+    expect(oneLocked.notice?.pending).toBe(1);
+    expect(oneLocked.notice?.label).toBe("Read sync paused (1)");
+    expect(oneLocked.notice?.detail).toContain("The Mac's screen is locked");
+
+    const bulkLocked = classifyReadSync({
+      persisted: true,
+      remoteReads: snap,
+      pendingReads: { "*": { unread: false, seen: old, attempts: 1, retryAt: 5000, error: lockedErr } },
+      syncError: "",
+    });
+    expect(bulkLocked.error).toBe("");
+    expect(bulkLocked.notice?.label).toBe("Read sync paused");
+
+    const queuedNoErr = classifyReadSync({
+      persisted: true,
+      remoteReads: snap,
+      pendingReads: {
+        [chat]: { unread: false, seen: old, attempts: 0, retryAt: 0 },
+        "+15557654321": { unread: false, seen: old, attempts: 0, retryAt: 0 },
+      },
+      syncError: "",
+    });
+    expect(queuedNoErr.error).toBe("");
+    expect(queuedNoErr.notice).toEqual({
+      pending: 2,
+      reason: "pending",
+      label: "Read sync pending (2)",
+      detail: "2 read updates are queued and retrying automatically.",
+    });
+
+    const mixedHard = classifyReadSync({
+      persisted: true,
+      remoteReads: snap,
+      pendingReads: {
+        [chat]: { unread: false, seen: old, attempts: 1, retryAt: 5000, error: lockedErr },
+        "+15557654321": { unread: false, seen: old, attempts: 1, retryAt: 5000, error: "imsg-read: Accessibility is not granted" },
+      },
+      syncError: "",
+    });
+    expect(mixedHard.error).toContain("Accessibility");
+    expect(mixedHard.notice).toBeNull();
+
+    const orphanSyncErr = classifyReadSync({
+      persisted: true,
+      remoteReads: snap,
+      pendingReads: {},
+      syncError: lockedErr,
+    });
+    expect(orphanSyncErr.error).toBe(lockedErr);
+    expect(orphanSyncErr.notice).toBeNull();
+  });
+
+  test("locked Mac reports a compact readSync notice instead of a hard error and clears on unlock", () => {
+    const f = fixture();
+    f.put("control.json", { locked: true });
+    const paused = f.run("--read", chat, "--seen", old);
+    expect(paused.unread).toBe(0);
+    expect(paused.error).toBe("");
+    expect(paused.readSync).toMatchObject({
+      pending: 1,
+      reason: "locked",
+      label: "Read sync paused (1)",
+    });
+    expect(paused.readSync.detail).toContain("screen is locked");
+
+    // Subsequent poll during backoff keeps the compact notice without re-running imsg-read.
+    const backoff = f.run();
+    expect(backoff.error).toBe("");
+    expect(backoff.readSync?.label).toBe("Read sync paused (1)");
+    expect(f.actions()).toHaveLength(1);
+
+    // Unlocking drains the queued read and clears the notice.
+    f.put("control.json", {});
+    const st = f.state(); st.pendingReads[chat].retryAt = 0; f.save(st);
+    const cleared = f.run();
+    expect(cleared.unread).toBe(0);
+    expect(cleared.error).toBe("");
+    expect(cleared.readSync).toBeUndefined();
+    expect(f.state().pendingReads).toEqual({});
+    expect(f.actions()).toHaveLength(2);
+  });
+});
+
+describe("the read action runs off the poll path (#125 item 2)", () => {
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+  /** Wait for the detached worker's result file and return what it says. */
+  const finished = async (home: string) => {
+    const dir = join(home, ".local/state/blip");
+    for (let i = 0; i < 100; i++) {
+      const name = readdirSync(dir).find(n => n.startsWith("read-action.json.") && n.endsWith(".done"));
+      if (name) return JSON.parse(readFileSync(join(dir, name), "utf8"));
+      await sleep(50);
+    }
+    throw new Error("the read worker never reported");
+  };
+
+  test("a mark-all still running is not mistaken for a failed one", async () => {
+    const f = fixture(); f.run();
+    f.extraEnv.BLIP_READ_GRACE_MS = "0";
+    f.put("control.json", { hang: true });
+    f.run("--mark-read");
+    // attempts is 1 while it runs; expanding "*" now would queue a --chat per
+    // conversation and open each on the Mac after --all had already read it.
+    f.run();
+    expect(Object.keys(f.state().pendingReads)).toEqual(["*"]);
+    f.put("control.json", {});
+    await finished(f.home);
+    f.run();
+    expect(f.actions()).toEqual([["--all"]]);
+    expect(f.state().pendingReads).toEqual({});
+  }, 20000);
+
+  test("a worker that died is noticed on the next poll, not after the deadline", async () => {
+    const f = fixture(); f.run();
+    f.extraEnv.BLIP_READ_GRACE_MS = "0";
+    f.put("control.json", { hang: true });
+    f.run("--read", chat, "--seen", old);
+    const marker = join(f.home, ".local/state/blip/read-action.json");
+    const { pid, pidStart } = JSON.parse(readFileSync(marker, "utf8"));
+    expect(processStartTime(pid)).toBe(pidStart);
+    for (let i = 0; i < 100 && f.actions().length === 0; i++) await sleep(50);
+    process.kill(-pid, "SIGKILL"); // detached: the worker leads its own group, imsg-read included
+    for (let i = 0; i < 100 && processStartTime(pid) !== ""; i++) await sleep(50);
+    const out = f.run();
+    expect(out.error).toContain("did not finish");
+    expect(f.state().pendingReads[chat].error).toContain("did not finish");
+    expect(existsSync(marker)).toBe(false);
+  }, 20000);
+
+  test("pin does not queue behind a slow read action on the Mac", async () => {
+    const f = fixture(); f.run();
+    f.extraEnv.BLIP_READ_GRACE_MS = "0";
+    f.put("control.json", { hang: true });
+    f.run("--read", chat, "--seen", old);
+    for (let i = 0; i < 100 && f.actions().length === 0; i++) await sleep(50);
+    const t = Date.now();
+    const out = f.run("--act", "pin", "--target", chat);
+    expect(Date.now() - t).toBeLessThan(4000);
+    expect(out.error).toContain("still working");
+    expect(f.actions()).toHaveLength(1);
+    f.put("control.json", {});
+    await finished(f.home);
+  }, 20000);
+  test("a hung imsg-read does not hold up polling, and its result is picked up later", async () => {
+    const f = fixture(); f.run();
+    f.extraEnv.BLIP_READ_GRACE_MS = "200";
+    f.put("control.json", { hang: true });
+    // Before this change the poll waited on imsg-read for up to 180 s (here, until
+    // the harness killed it at 10 s and `run` failed on the exit status).
+    let t = Date.now();
+    const first = f.run("--read", chat, "--seen", old);
+    expect(Date.now() - t).toBeLessThan(4000);
+    expect(first.unread).toBe(0);
+    expect(f.state().pendingReads[chat].attempts).toBe(1);
+    // Polls while it hangs return at once, start nothing else, and keep the intent.
+    t = Date.now();
+    const second = f.run();
+    expect(Date.now() - t).toBeLessThan(4000);
+    expect(second.unread).toBe(0);
+    expect(f.actions()).toHaveLength(1);
+    expect(f.state().pendingReads[chat]).toBeDefined();
+    // The Mac answers; the next poll folds the result in and retires the intent.
+    f.put("control.json", {});
+    const marker = join(f.home, ".local/state/blip/read-action.json");
+    expect((await finished(f.home)).ok).toBe(true);
+    f.run();
+    expect(f.state().pendingReads).toEqual({});
+    expect(existsSync(marker)).toBe(false);
+    expect(readdirSync(dirname(marker)).filter(n => n.endsWith(".done"))).toEqual([]);
+    expect(f.actions()).toHaveLength(1);
+  }, 20000);
+
+  test("a failure that ends after the poll left is kept with its error and retried", async () => {
+    const f = fixture(); f.run();
+    f.extraEnv.BLIP_READ_GRACE_MS = "0";
+    f.put("control.json", { hang: true, fail: true });
+    f.run("--read", chat, "--seen", old);
+    f.put("control.json", { fail: true });
+    const marker = join(f.home, ".local/state/blip/read-action.json");
+    await finished(f.home);
+    const out = f.run();
+    expect(out.error).toContain("Accessibility");
+    expect(f.state().pendingReads[chat].attempts).toBe(1);
+    expect(f.state().pendingReads[chat].error).toContain("Accessibility");
+    expect(existsSync(marker)).toBe(false);
+  }, 20000);
+
+  test("grace period is bounded and configurable", () => {
+    expect(readActionGraceMs({})).toBe(5000);
+    expect(readActionGraceMs({ BLIP_READ_GRACE_MS: "250" })).toBe(250);
+    expect(readActionGraceMs({ BLIP_READ_GRACE_MS: "-1" })).toBe(5000);
+    expect(readActionGraceMs({ BLIP_READ_GRACE_MS: "junk" })).toBe(5000);
+    expect(readActionGraceMs({ BLIP_READ_GRACE_MS: "9999999" })).toBe(60000);
+  });
+});
+
+describe("settleReadAction", () => {
+  const a = { chat, unread: false, seen: old, attempts: 1, token: "t1", startedAt: 1000 };
+  const pend = { [chat]: { unread: false, seen: old, attempts: 1, retryAt: 3000 } };
+  test("a running action changes nothing and blocks the next", () => {
+    expect(settleReadAction(pend, a, 5000)).toEqual({ pending: pend, settled: false, error: "" });
+  });
+  test("success retires the intent", () => {
+    const r = settleReadAction(pend, { ...a, done: { ok: true, error: "", at: 2000 } }, 5000);
+    expect(r).toEqual({ pending: {}, settled: true, error: "" });
+  });
+  test("failure keeps the intent, with backoff counted from when the action ended", () => {
+    const r = settleReadAction(pend, { ...a, done: { ok: false, error: "imsg-read: Accessibility is not granted", at: 181000 } }, 182000);
+    expect(r.settled).toBe(true);
+    expect(r.error).toContain("Accessibility");
+    expect(r.pending[chat]).toMatchObject({ attempts: 1, retryAt: 183000 });
+    expect(r.pending[chat]!.error).toContain("Accessibility");
+  });
+  test("a worker that never reports is a failure after the deadline, never a lost intent", () => {
+    expect(settleReadAction(pend, a, 1000 + READ_ACTION_DEADLINE_MS).settled).toBe(false);
+    const r = settleReadAction(pend, a, 1001 + READ_ACTION_DEADLINE_MS);
+    expect(r.settled).toBe(true);
+    expect(r.pending[chat]).toBeDefined();
+    expect(r.pending[chat]!.error).toContain("did not finish");
+  });
+  test("a live worker is still running however old the clock says it is", () => {
+    // After suspend the wall clock jumps; a second copy must not start.
+    expect(settleReadAction(pend, { ...a, alive: true }, 1000 + READ_ACTION_DEADLINE_MS * 50).settled).toBe(false);
+  });
+  test("a worker known to be gone fails at once", () => {
+    const r = settleReadAction(pend, { ...a, alive: false }, 1001);
+    expect(r.settled).toBe(true);
+    expect(r.pending[chat]!.error).toContain("did not finish");
+  });
+  test("a clock set back does not block the queue", () => {
+    expect(settleReadAction(pend, { ...a, startedAt: 1000 + 3_600_000 }, 1000).settled).toBe(true);
+  });
+  test("an old result does not retire an identical intent queued again", () => {
+    const again = { [chat]: { unread: false, seen: old, attempts: 0, retryAt: 0 } };
+    const r = settleReadAction(again, { ...a, done: { ok: true, error: "", at: 2000 } }, 5000);
+    expect(r).toEqual({ pending: again, settled: true, error: "" });
+  });
+  test("a result for an intent a newer gesture replaced is ignored", () => {
+    const newer = { [chat]: { unread: true, seen: "", attempts: 0, retryAt: 0 } };
+    const r = settleReadAction(newer, { ...a, done: { ok: true, error: "", at: 2000 } }, 5000);
+    expect(r).toEqual({ pending: newer, settled: true, error: "" });
+  });
+  test("parseReadAction rejects junk and strips control characters", () => {
+    expect(parseReadAction({ ...a, chat: "" })).toBeNull();
+    expect(parseReadAction({ ...a, unread: "no" })).toBeNull();
+    expect(parseReadAction({ ...a, attempts: -1 })).toBeNull();
+    expect(parseReadAction({ ...a, token: "../../state" })).toBeNull(); // it names a file
+    expect(parseReadAction({ ...a, alive: true })!.alive).toBeUndefined(); // never trusted from disk
+    expect(parseReadAction({ ...a, done: { ok: true, error: "x\u0007y", at: 1 } })!.done!.error).toBe("x y");
+  });
 });

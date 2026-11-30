@@ -267,6 +267,12 @@ FocusScope {
   /** The Mac is reachable but nobody is logged in at its screen: reading works, sending cannot. */
   readonly property bool macSignedOut: online && hostWidget ? hostWidget.macSession === "signed-out" : false
   readonly property string macSignedOutText: "The Mac is signed out: Blip can read, but cannot send until you log in at the Mac."
+
+  /** Compact read-sync pause/pending indicator when updates are queued waiting on a locked Mac or retry. */
+  readonly property var readSync: (online && hostWidget && hostWidget.readSync && Number(hostWidget.readSync.pending) > 0)
+    ? hostWidget.readSync : null
+  property bool readSyncExpanded: false
+  onReadSyncChanged: if (!readSync) readSyncExpanded = false
   readonly property int unread: hostWidget ? hostWidget.unread : 0
   readonly property var toastAllowlist: hostWidget ? hostWidget.toastAllowlist : []
   readonly property bool toastAllowlistLoaded: hostWidget ? hostWidget.toastAllowlistLoaded === true : false
@@ -2695,7 +2701,7 @@ FocusScope {
   property bool splitView: false
   // Only the standalone window supplies chrome; the bar popout stays unchanged.
   property var windowChrome: null
-  property int sidebarWidth: Math.min(340, Math.max(260, width * 0.30))
+  property int sidebarWidth: Math.min(Style.space(340), Math.max(Style.space(260), width * 0.30))
   readonly property bool listShowing: splitView || !inThread
 
   // Keep window actions reachable even while the contact review fills the view.
@@ -2849,6 +2855,72 @@ FocusScope {
               text: "NEW MESSAGE"
               foreground: root.foreground
               fontFamily: root.fontFamily
+            }
+
+            // Hover for details about queued read updates, or click to expand.
+            Rectangle {
+              id: readSyncPill
+              objectName: "blipReadSyncIndicator"
+              visible: root.listShowing && root.readSync !== null && !root.newMode && !root.searchShowing
+              onVisibleChanged: if (!visible) root.readSyncExpanded = false
+              Accessible.role: Accessible.Button
+              Accessible.name: root.readSync ? String(root.readSync.label || "") : ""
+              readonly property real maxPillWidth: listContent.width
+              Layout.maximumWidth: maxPillWidth
+              implicitWidth: Math.min(maxPillWidth, readSyncRow.implicitWidth + Style.space(12))
+              implicitHeight: readSyncRow.implicitHeight + Style.space(4)
+              radius: height / 2
+              color: readSyncHover.hovered || root.readSyncExpanded
+                ? root.hoverFill
+                : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
+              Row {
+                id: readSyncRow
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.leftMargin: Style.space(6)
+                anchors.rightMargin: Style.space(6)
+                spacing: Style.space(4)
+                Text {
+                  id: readSyncIcon
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "↻"
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: root.fontCaption
+                }
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Math.min(implicitWidth, Math.max(0, readSyncPill.maxPillWidth - Style.space(12) - readSyncIcon.implicitWidth - readSyncRow.spacing))
+                  text: root.readSync ? String(root.readSync.label || "") : ""
+                  textFormat: Text.PlainText
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: root.fontCaption
+                  elide: Text.ElideRight
+                }
+              }
+              HoverHandler { id: readSyncHover; cursorShape: Qt.PointingHandCursor }
+              TapHandler { onTapped: root.readSyncExpanded = !root.readSyncExpanded }
+              PanelToolTip {
+                visible: root.readSync !== null && !root.readSyncExpanded && readSyncHover.hovered
+                width: Math.min(Style.space(280), Math.max(Style.space(180), listContent.width))
+                text: root.readSync ? String(root.readSync.detail || "") : ""
+                fontFamily: root.fontFamily
+              }
+            }
+            Text {
+              objectName: "blipReadSyncDetail"
+              Layout.fillWidth: true
+              visible: root.online && root.listShowing && root.readSync !== null
+                && root.readSyncExpanded && !root.newMode && !root.searchShowing
+              text: root.readSync ? String(root.readSync.detail || "") : ""
+              textFormat: Text.PlainText
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: root.fontCaption
+              wrapMode: Text.WordWrap
             }
 
             // ------------------------------------------------ SEARCH
@@ -3039,7 +3111,7 @@ FocusScope {
                       // Hidden layouts defer their first measurement. Derive
                       // the size from the pane's known width and supply both
                       // implicit size and layout hints before the first open.
-                      readonly property real avatarSize: Math.min(76, Math.max(56,
+                      readonly property real avatarSize: Math.min(Style.space(76), Math.max(Style.space(56),
                         ((root.splitView ? root.sidebarWidth - Style.space(24) : root.width)
                           - pinnedGrid.columnSpacing * 2) / 3 * 0.80))
                       implicitWidth: avatarSize

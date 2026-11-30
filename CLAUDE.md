@@ -228,7 +228,28 @@ what it is handed. Keep it that way.
 - **Read sync is an acknowledged, durable action queue.** `pendingReads` in
   state.json stores only chat ids, desired read/unread state, visible timestamps,
   retry counters/deadlines and bounded bridge status errors. Persist BEFORE any
-  Mac mutation, then execute one due action per collector run. Never detach it.
+  Mac mutation, then start one due action per collector run. The action runs in
+  its own worker process (`startReadAction`, `collector.ts --read-worker`), because
+  `imsg-read` has a 180 s timeout and one hung Mac call used to stall every poll
+  and toast behind it (#125 item 2). It is detached from the POLL, never from its
+  ACKNOWLEDGEMENT. One writer per file: the collector writes the marker
+  `read-action.json` first (so no second action starts while one runs), the worker
+  writes only its own `read-action.json.<token>.done`, and the collector remains
+  the SOLE writer of state.json, folding the result in (`settleReadAction`) on the
+  poll that started it (it waits up to `BLIP_READ_GRACE_MS`, default 5 s) or on a
+  later one. Two writers on any of those lose acknowledgements.
+  Four rules came out of the review of the first version:
+  (1) Settle at the TOP of `collect()`, before anything reads the queue, and never
+  expand a `*` that is still running: it has `attempts` 1 without having failed.
+  (2) The marker records the worker's pid and /proc start time. A live worker is
+  running however old the clock says it is (suspend must not start a second copy);
+  a worker gone without a result fails at once. The 190 s deadline covers only a
+  marker with no process recorded. Save state.json BEFORE removing the marker.
+  (3) A result belongs to the attempt that started it (unread, seen AND attempts).
+  (4) Pin and mute are refused while a worker runs: the Mac takes one Messages
+  action at a time, and waiting on its lock stalls the poll for 60 s.
+  Known and accepted: an intent queued behind a slow action starts on the next
+  poll, not the moment the action ends.
   A failed action survives restarts and retries with backoff (2–60 seconds).
   `--all` is attempted once; a failure or interruption keeps its click timestamp
   and becomes per-chat `--through` retries from the next complete snapshot.
@@ -256,7 +277,10 @@ what it is handed. Keep it that way.
   because Messages selection is process-global. `push_read` still defaults to
   `all`; this installation may opt into `thread` in bridge.conf. `off` suppresses
   explicit menu read pushes too. `read_push=` reports policy; `watch=` reports
-  watcher health. Never conflate those.
+  watcher health. Never conflate those. Queued intents waiting on a locked Mac
+  screen (or retrying without a hard error) surface through `BlipOutput.readSync`
+  (`classifyReadSync`) as a compact muted indicator in BlipView and `read_sync=`
+  in IPC `status`; hard bridge and permission errors surface through the fork's floating notices.
 - **No message content in state.json.** `~/.local/state/blip/state.json` holds
   timestamps, counts, opaque SHA-256 toast keys, self-chat ids, and group
   metadata. It is atomic and `0600`; no message bodies are allowed. EXCEPTION
@@ -302,7 +326,8 @@ what it is handed. Keep it that way.
 - **One person lives in several Contacts sources** (iCloud, Exchange, On My
   Mac) under slightly different spellings. That is NOT ambiguity — names
   (`name_for`) and photos (`cmd_avatar`) treat a collision only WITHIN one
-  source as ambiguous. Got this wrong twice (2.0.0 photos, 1.9.4 names →
+  source as ambiguous. Within a source, two cards are still one person when
+  one name's WORDS lead the other's (`_same_person`: the fuller name wins; #173). Got this wrong twice (2.0.0 photos, 1.9.4 names →
   "Rob T shows as a number").
   **Phone numbers match the way Contacts matches them.** The last-ten key is
   exact, tried first, and decides whenever it hits. Only when it finds nothing
@@ -343,6 +368,16 @@ what it is handed. Keep it that way.
   Duplicate scans include named conversations and short codes. The private
   `audit-cache.json` holds contact summaries only and is reused only after
   validating the handle-set and current Mac store fingerprints.
+- **Geometry follows Omarchy's scale through `Style.space()`.** Omarchy's one
+  text-size knob, `omarchy display text size`, writes `[font] base-size` to
+  `~/.config/omarchy/shell.toml`; `Style.fontScale = base/12` drives BOTH
+  `Style.font.*` and `Style.space()` (via `effectiveSpacingScale`). A bare
+  pixel literal for a size silently stops scaling while the text inside it
+  grows. Scale the window's defaults and minimum, the sidebar's 260–340
+  bounds, and pinned avatars' 56–76 bounds.
+  BlipWindow's saved-size guard compares against `win.minimumSize`, not the
+  literal, so a size saved at a smaller base-size is not restored below the
+  scaled minimum. At the default base-size 12 every `Style.space(n)` is `n`.
 - **Blip toast permission is local, not Messages Hide Alerts.** Conversation
   menus use `toast-allowlist.ts` to update the existing `allowlist.json`.
   Matching stays exact chat OR handle, as in `selectToasts`; disabling removes
