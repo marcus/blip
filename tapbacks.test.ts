@@ -98,6 +98,9 @@ describe("imsg-react: bubble label matching", () => {
     expect(matches("Ann, ok, 18:03", "ok")).toBe(true);
     expect(matches("Ann, ok, 2 reactions, You laughed at this, 18:03", "ok")).toBe(true);
     expect(matches("Ann, ok, 1 reaction, Bo loved this, 6:03 PM", "ok")).toBe(true);
+    expect(matches("Ann, ok, 3 reactions, Latest: Bo loved this, 18:03", "ok")).toBe(true);
+    expect(matches("Ann, ok, 3 reactions, 2 hearts, 1 thumb up, 18:03", "ok")).toBe(true);
+    expect(matches("Ann, ok, 2 reactions, 1 sticker, Bo reacted with 🔥, 18:03", "ok")).toBe(true);
     expect(matches("Ann, a, b, 18:03", "a, b")).toBe(true);
   });
 
@@ -110,6 +113,8 @@ describe("imsg-react: bubble label matching", () => {
   test("never a longer text that starts the same way", () => {
     expect(matches("Ann, ok, see you, 18:03", "ok")).toBe(false);
     expect(matches("Ann, ok, I loved this, 18:03", "ok")).toBe(false);
+    expect(matches("Ann, ok, Latest: I loved this, 18:03", "ok")).toBe(false);
+    expect(matches("Ann, ok, 2 hearts, 18:03", "ok")).toBe(false);
     expect(matches("Ann, ok, 2 reactions, and more, 18:03", "ok")).toBe(false);
     expect(matches("Ann, okay, 18:03", "ok")).toBe(false);
   });
@@ -210,7 +215,8 @@ describe("message menu: tapbacks", () => {
     expect(view).not.toContain("id: reactProc");
     const proc = widget.slice(widget.indexOf("id: reactProc"), widget.indexOf("// ------------------------------------------------------------ toasts"));
     expect(proc).toContain("if (code === 0) root.tapbackExited(root.tapbackChat, true)");
-    expect(proc).toContain("else root.tapbackFailed(root.tapbackChat, TapbackActions.tapbackFailure(code, reactProc.lastErr))");
+    expect(proc).toContain("root.tapbackFailed(root.tapbackChat, TapbackActions.tapbackFailure(code, reactProc.lastErr))");
+    expect(proc).toContain("reactProc.sawStderr = true");
     // a tool that never started emits no exited: caught the way the collector is
     expect(proc).toContain("reactProc.sawExit = true");
     expect(proc).toContain("if (!reactProc.sawExit && !reactProc.running) root.tapbackFailed(root.tapbackChat, TapbackActions.TAPBACK_NOT_STARTED)");
@@ -224,7 +230,9 @@ describe("message menu: tapbacks", () => {
     expect(exited.indexOf("{ done: true })")).toBeLessThan(exited.indexOf("root.requestThreadLoad(chat)"));
     const failed = exited.slice(exited.indexOf("} else {"));
     expect(failed).toContain("root.pendingTapback = null");
-    expect(failed).toContain("if (root.active && String(root.active.chat) === chat) root.note = root.hostWidget.takeTapbackFailure(chat)");
+    // A hidden surface (closed popout) must never steal takeTapbackFailure from the visible window.
+    expect(failed).toContain("if (root.surfaceOpen && root.inThread && root.active && String(root.active.chat) === chat)");
+    expect(failed).toContain("root.hostWidget.takeTapbackFailure(chat)");
     // opening the conversation later, in either surface, says it there
     const show = view.slice(view.indexOf("function showThread"), view.indexOf("clearAttachments()", view.indexOf("function showThread")));
     expect(show.indexOf('note = ""')).toBeLessThan(show.indexOf("hostWidget.takeTapbackFailure(String(t.chat))"));

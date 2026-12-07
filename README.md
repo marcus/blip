@@ -13,11 +13,11 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-2.8.0-0a84ff?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-2.8.1-0a84ff?style=flat-square">
   <img alt="Omarchy" src="https://img.shields.io/badge/Omarchy-plugin-5fd7ff?style=flat-square">
   <img alt="QuickShell" src="https://img.shields.io/badge/QuickShell-QML-0a84ff?style=flat-square">
   <img alt="bun" src="https://img.shields.io/badge/bun-TypeScript-f9f1e1?style=flat-square">
-  <img alt="tests" src="https://img.shields.io/badge/tests-1000%20passing-2ea043?style=flat-square">
+  <img alt="tests" src="https://img.shields.io/badge/tests-1023%20passing-2ea043?style=flat-square">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square">
 </p>
 
@@ -675,6 +675,32 @@ rather than hang:
 ```bash
 ~/bin/imsg chats 1 >/dev/null && echo "gateway reachable"
 ```
+
+### If the Mac starts refusing SSH
+
+Every long-lived Blip session on the Mac is an `imsg serve` or `imsg watch`
+process inside an `sshd-session`, and each is meant to die when the Linux side
+that opened it goes away. When they do not, they pile up until launchd cannot
+spawn another `sshd` — and then the gateway rejects **every** incoming ssh, not
+just Blip's. Blip itself looks fine right up to that point, because it keeps
+working through one-shot calls.
+
+Count them on the Mac:
+
+```bash
+pgrep -fl 'imsg serve|imsg watch'
+ps -axo pid,ppid,lstart,command | grep -E '[i]msg (serve|watch)'
+launchctl print system/com.openssh.sshd | grep 'copy count'
+```
+
+More than a couple, especially any whose parent is `1`, means orphans: the
+Linux process that owned the connection is gone and sshd never signalled the
+child. Kill the stale ones (keep the newest) and ssh recovers immediately;
+turning Remote Login off and on does the same when a process needs root to
+kill. On Linux, `ps -eo pid,ppid,args | grep '[i]msg serve'` should show every
+channel parented to `blip-bridged` — if a `ssh: … [mux]` process owns them,
+the channels belong to a connection nothing is tracking, which is the bug, not
+the workaround.
 
 ## Removing Blip
 

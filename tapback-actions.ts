@@ -70,15 +70,26 @@ export function repliesOn(conf: string): boolean {
   return confOn(conf, "replies");
 }
 
-function confOn(conf: string, key: string): boolean {
+/** Last-line-wins value for one `key=value` entry in bridge.conf: `#` comments
+ *  and whitespace dropped, one pair of quotes stripped — matching blip-shim's
+ *  parser verbatim so later overrides (e.g. `automation=off` after
+ *  `automation=on`) always win. */
+export function confValue(conf: string, key: string): string {
   let v = "";
+  const want = String(key || "").toLowerCase();
   for (const raw of String(conf || "").split("\n")) {
     const line = raw.replace(/#.*/, "").replace(/\s+/g, "");
     const eq = line.indexOf("=");
-    if (eq < 0 || line.slice(0, eq) !== key) continue;
+    if (eq < 0 || line.slice(0, eq).toLowerCase() !== want) continue;
     v = line.slice(eq + 1).replace(/^"/, "").replace(/"$/, "").replace(/^'/, "").replace(/'$/, "");
   }
-  return ["on", "yes", "true", "1"].includes(v.toLowerCase());
+  return v;
+}
+
+/** Boolean key in bridge.conf: last line wins, on/yes/true/1 in any case. */
+export function confOn(conf: string, key: string): boolean {
+  const v = confValue(conf, key).toLowerCase();
+  return v === "on" || v === "yes" || v === "true" || v === "1";
 }
 
 /** Same rule as imsg-react's LINK: a link turns the bubble into a preview
@@ -121,10 +132,10 @@ export function myTapback(message: TapbackTarget | null): string {
 }
 
 /** True when imsg-react would act on the bubble: a delivered text message in
- *  a 1:1, with no attachment, link or card. Everything else it refuses on the
- *  Mac, so the menu does not offer it. */
-export function canTapback(message: TapbackTarget | null, group: boolean): boolean {
-  if (!message || group) return false;
+ *  a 1:1 or group conversation, with no attachment, link or card. Everything
+ *  else it refuses on the Mac, so the menu does not offer it. */
+export function canTapback(message: TapbackTarget | null, _group = false): boolean {
+  if (!message) return false;
   if (!String(message.guid || "")) return false;
   if (message.retracted || message.audio || message.pending || message.failed || message.scheduled) return false;
   if ((message.attachments ?? []).length > 0 || message.link) return false;
@@ -204,8 +215,8 @@ export interface PendingTapback { chat: string; guid: string; kind: string; remo
 /** Loads after imsg-react exited 0 before chat.db has the last word anyway.
  *  In a self-thread Messages writes a second copy of each tapback, an echo
  *  from your own address, a moment after the first; until it lands the old
- *  state still shows. At the view's 600 ms reload, about five seconds. */
-export const SETTLE_TRIES = 8;
+ *  state still shows. At the view's 250 ms reload, 20 tries = 5 seconds. */
+export const SETTLE_TRIES = 20;
 
 export function pendingTapback(chat: string, guid: string, kind: string, current: string): PendingTapback {
   return { chat, guid, kind, remove: current === kind, done: false, tries: 0 };

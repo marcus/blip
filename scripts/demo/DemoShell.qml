@@ -59,6 +59,16 @@ ShellRoot {
     function conversationAct(kind, chat) { }
     function showApp() { }
     function takeTapbackFailure(chat) { return "" }
+
+    // Synthetic call state: the demo never contacts FaceTime or Messages.
+    property bool facetime: false
+    property string facetimePhase: ""
+    readonly property bool facetimeRunning: facetimePhase !== ""
+    signal facetimeUpdated(string chat, string phase, bool ok)
+    function takeFaceTimeFailure(chat) { return "" }
+    function startFaceTime(chat, targetArgs) { facetimePhase = "approved"; return true }
+    function stopFaceTime() { facetimePhase = "" }
+    function openFaceTimeLink(url) { return true }
   }
 
   FileView {
@@ -205,6 +215,11 @@ ShellRoot {
       }
       function threads(): string { return String(host.threads.length) }
       function macsession(state: string): string { host.macSession = state; return state }
+      function facetime(state: string): string {
+        host.facetime = state !== "off"
+        host.facetimePhase = state === "active" ? "approved" : ""
+        return state
+      }
       function readsync(state: string): string {
         if (state === "locked") host.readSync = { pending: 1, reason: "locked", label: "Read sync paused (1)", detail: "Read updates are queued and will sync when unlocked. The Mac's screen is locked, so System Events can reach no window; unlock it, or set System Settings ▸ Lock Screen ▸ Start Screen Saver when inactive to Never (README, Keeping the Mac awake)" }
         else if (state === "pending") host.readSync = { pending: 2, reason: "pending", label: "Read sync pending (2)", detail: "2 read updates are queued and retrying automatically." }

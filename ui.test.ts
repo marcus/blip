@@ -140,6 +140,8 @@ describe("QML safety invariants", () => {
     expect(panel).toContain('receipt: "Sending…", receiptDetail: "", receiptSlot: true');
     // the read watermark never takes a pending bubble's local-clock stamp
     expect(panel).toContain("if (list[k].pending === true || list[k].scheduled === true) continue");
+    // failure reasons wrap at word boundaries (not mid-word via WrapAnywhere)
+    expect(panel).not.toContain("wrapMode: Text.WrapAnywhere");
   });
 
   test("message text leaves this machine on stdin, never in argv (audit #4)", () => {
@@ -305,6 +307,9 @@ describe("QML safety invariants", () => {
     const nav = window.slice(window.indexOf("function navText"), window.indexOf("function saveWinState"));
     expect(nav.indexOf("var typed = event.text")).toBeLessThan(nav.indexOf("Qt.Key_1"));
     expect(nav).toContain("Qt.ShiftModifier");
+    // Ctrl/Alt/Meta combos (e.g. Ctrl+N, Ctrl+/) must never be rewritten into list jumps
+    expect(nav.indexOf("Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier")).toBeLessThan(nav.indexOf("Qt.Key_Slash"));
+    expect(nav.indexOf("Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier")).toBeLessThan(nav.indexOf("Qt.Key_N"));
   });
 
   test("the conversation menu matches Messages: pin, read/unread, alerts, delete", () => {
@@ -347,6 +352,12 @@ describe("QML safety invariants", () => {
     expect(panel).toContain("openThread(threads[i])");
     const catcher = panel.slice(panel.indexOf("function catchNavText"), panel.indexOf("function catchEscape"));
     expect(catcher).toContain('text >= "1" && text <= "9"');
+    // Popups, menus, share sheet, and typing u/U in a focused composer are never hijacked.
+    expect(catcher).toContain("emojiPopup.visible");
+    expect(catcher).toContain("messageMenu.visible");
+    expect(catcher).toContain("contactMenu.visible");
+    expect(catcher).toContain('shareUrl !== ""');
+    expect(catcher).toContain('(text === "u" || text === "U") && composeField.activeFocus');
     // A queued attachment still blocks the 1-9 jump: with a draft armed the
     // keystroke belongs to the caption, not to thread navigation.
     expect(catcher).toContain("root.attachCount > 0");
@@ -400,7 +411,7 @@ describe("QML safety invariants", () => {
     expect(open.indexOf("cursor = indexOfChat(t.chat)")).toBeLessThan(open.indexOf("showThread(t)"));
     // A committed open must not arm another peek or mark a preview read.
     expect(open).not.toMatch(/^\s*cursorMoved\(\)/m);
-    expect(open).toContain("if (!(peeking && isShowing(t)))");
+    expect(open).toContain("if (!(peeking && isShowing(t) && (rendered || loading)))");
   });
 
   test("rows register themselves as the cursor row instead of scanning threads", () => {
@@ -514,14 +525,18 @@ describe("QML safety invariants", () => {
     // like every other knob, is re-read on save, and reads as 1 when absent.
     expect(widget).toContain("property real scrollGain: 1.0");
     expect(widget).toContain("property real touchpadScrollGain: 1.0");
-    expect(widget).toContain("root.scrollGain = root.parseGain(t, /^\\s*scroll_gain\\s*=\\s*['\"]?(\\d*\\.?\\d+)/mi)");
-    expect(widget).toContain("root.touchpadScrollGain = root.parseGain(t, /^\\s*touchpad_scroll_gain\\s*=\\s*['\"]?(\\d*\\.?\\d+)/mi)");
+    expect(widget).toContain('root.scrollGain = root.parseGain(t, "scroll_gain")');
+    expect(widget).toContain('root.touchpadScrollGain = root.parseGain(t, "touchpad_scroll_gain")');
+    expect(widget).toContain('root.automationOn = TapbackActions.confOn(t, "automation")');
+    expect(widget).toContain('root.otpAutofill = TapbackActions.confOn(t, "otp_autofill")');
+    expect(widget).toContain('root.uiFontTheme = TapbackActions.confValue(t, "ui_font").toLowerCase() === "theme"');
     expect(widget).toContain("root.scrollGain = 1.0; root.touchpadScrollGain = 1.0;");
     expect(widget).toContain('+ " scroll_gain=" + root.scrollGain');
     expect(parseScrollGain("")).toBe(1);
     expect(parseScrollGain("host=mac\n")).toBe(1);
     expect(parseScrollGain("scroll_gain=0.25\n")).toBe(0.25);
-    expect(parseScrollGain("  scroll_gain = '0.5'\n")).toBe(0.5);
+    expect(parseScrollGain("scroll_gain=0.25\nscroll_gain=0.5\n")).toBe(0.5);
+    expect(parseScrollGain("  scroll_gain = '0.5' # comment\n")).toBe(0.5);
     expect(parseScrollGain("scroll_gain=.5")).toBe(0.5);
     expect(parseScrollGain("scroll_gain=0")).toBe(1);
     expect(parseScrollGain("scroll_gain=abc")).toBe(1);
@@ -531,6 +546,7 @@ describe("QML safety invariants", () => {
     expect(parseScrollGain("touchpad_scroll_gain=0.5")).toBe(1);
     expect(parseTouchpadScrollGain("scroll_gain=0.25")).toBe(1);
     expect(parseTouchpadScrollGain("scroll_gain=0.25\ntouchpad_scroll_gain=0.5")).toBe(0.5);
+    expect(parseUiFontSize("ui_font_size=16\nui_font_size=12\n")).toBe(12);
   });
 
   test("inline playback scopes explicit play intent to the conversation", () => {
@@ -647,7 +663,13 @@ describe("QML safety invariants", () => {
     expect(panel.split("root.markRead(root.threadRunningChat, seen)").length - 1).toBe(2);
     expect(panel).not.toContain("root.hostWidget.markThreadRead(");
     expect(panel).toContain("onActiveFocusChanged: if (activeFocus) root.commitPeek()");
-    expect(qmlFunction("commitPeek")).toContain("if (!loading) markRead(String(active.chat), seenTs)");
+    // A failed peek (!rendered) must never mark unread messages read unseen.
+    expect(qmlFunction("commitPeek")).toContain("if (!loading && rendered) markRead(String(active.chat), seenTs)");
+    expect(qmlFunction("openThread")).toContain("if (!(peeking && isShowing(t) && (rendered || loading)))");
+    // Context-menu Mark as Read clears peeking ONLY when marking that same peeked row.
+    const ctxRead = qmlFunction("markContextRead");
+    expect(ctxRead).toContain("if (isShowing(t)) peeking = false");
+    expect(ctxRead).toContain("hostWidget.markThreadRead(");
     expect(window).toContain("readonly property bool peeking: view.peeking");
     expect(widget).toContain("w.inThread === true && w.peeking !== true");
   });
@@ -723,7 +745,7 @@ describe("QML safety invariants", () => {
     // OPT-IN: one bridge.conf key, default OFF (the invariant: never animate
     // the wheel by default; unproven on an MX Master until Fred's hand says so)
     expect(widget).toContain("property bool smoothScroll: false");
-    expect(widget).toContain("root.smoothScroll = /^\\s*smooth_scroll\\s*=\\s*['\"]?(on|true|1|yes)\\b/mi.test(t)");
+    expect(widget).toContain('root.smoothScroll = TapbackActions.confOn(t, "smooth_scroll")');
     expect(widget).toContain("root.smoothScroll = false;");
     expect(widget).toContain('(root.smoothScroll ? " smooth_scroll=on" : "")');
     expect(widget).not.toContain('setting("smoothScroll"');
@@ -732,6 +754,7 @@ describe("QML safety invariants", () => {
     expect(parseSmoothScroll("host=mac\nscroll_gain=0.25\n")).toBe(false);
     expect(parseSmoothScroll("smooth_scroll=on")).toBe(true);
     expect(parseSmoothScroll("smooth_scroll = 'true'\n")).toBe(true);
+    expect(parseSmoothScroll("smooth_scroll=on\nsmooth_scroll=off\n")).toBe(false);
     expect(parseSmoothScroll("smooth_scroll=off")).toBe(false);
     expect(parseSmoothScroll("smooth_scroll=onward")).toBe(false);
   });
@@ -1101,13 +1124,23 @@ test("a thread response taken before a local send or failure cannot replace bubb
    expect(panel).toContain('active: root.surfaceOpen && !root.contactsOpen && root.shareUrl === ""');
    expect(panel).toContain('String(root.active.chat) === String(thread.chat)) root.focusDefault()');
  });
-// A picture-only message has no text bubble, so its tapback pill must live on
-// the picture (or file chip) itself, through the one shared TapbackPill.
-test("tapbacks on picture-only messages get a pill on the picture", () => {
+// A picture-only or link-card-only message has no text bubble, so its tapback
+// pill must live on the link card, picture, sticker, audio, or file chip itself,
+// through the one shared TapbackPill bound to shownTapbacks.
+test("tapbacks render on every bubble shape (text, link card, picture, sticker, audio, file chip)", () => {
   expect(panel).toContain("component TapbackPill: ReactionBadge {");
-  expect(panel.split("TapbackPill {").length - 1).toBe(6);   // text, picture, file, standalone sticker, voice message, link card
-  expect(panel).toContain('readonly property bool pillHere: index === 0 && String(bubbleRow.modelData.text || "") === ""');
+  expect(panel.split("TapbackPill {").length - 1).toBe(6);   // text bubble, link card, picture, sticker, audio, file chip
+  expect(panel).not.toContain("tapbacks: bubbleRow.modelData.tapbacks");
+  expect(panel).toContain("readonly property bool pillHere: index === 0 && !textBubbleRow.visible && !linkRow.visible");
+  expect(panel).toContain("readonly property bool pillHere: !textBubbleRow.visible && bubbleRow.hasReactions");
+  expect(panel).toContain("id: linkCardWrap");
   expect(panel).toContain("+ (pillHere ? Style.space(26) : 0)");
+  expect(panel).toContain("+ (linkRow.pillHere ? Style.space(26) : 0)");
+  // Live reaction activity reloads the open thread even when last_ts did not advance
+  expect(panel).toContain("property string activeActivityTs:");
+  expect(panel).toContain("String(t.last_ts) !== activeLastTs || curActivity !== activeActivityTs");
+  // Dragging the conversation scrollbar updates flick.stick so deferred reloads fire
+  expect(panel).toContain("else flick.stick = flick.atYEnd");
 });
  test("composer boundary arrows use visual lines and preserve modified keys", () => {
    const source = readFileSync(new URL("./ComposerInput.qml", import.meta.url), "utf8");
@@ -1179,10 +1212,43 @@ describe("a message can carry several files (multi-file drafts)", () => {
   });
 
   test("switching threads still drops every queued file", () => {
-    // a queued file must never survive into another conversation
+    // a queued file must never survive into another conversation, while an active
+    // multi-file batch finishes shipping in the background to its pinned chat
     const clear = source("clearAttachments", "/** Ship the next queued file");
     expect(clear).toContain("root.attachDrafts = []");
-    expect(clear).toContain("root.fileQueue = []");
+    expect(clear).toContain("if (!fileSendProc.running && !fileSendProc.continueBatch) root.fileQueue = []");
+  });
+
+  test("multi-file send isolates fileSendChat/fileSendText and pumps next part onExited", () => {
+    const fproc = panel.slice(panel.indexOf("id: fileSendProc"), panel.indexOf("id: contactProc"));
+    // Never share sendChat/sendText with text sendProc
+    expect(fproc).toContain("root.fileSendChat");
+    expect(fproc).toContain("root.fileSendText");
+    expect(fproc).not.toContain("root.sendChat");
+    expect(fproc).not.toContain("root.sendText");
+    // Next part pumps from onExited via Qt.callLater, never synchronously while running
+    expect(fproc).toContain("fileSendProc.continueBatch = true");
+    expect(fproc).toContain("onExited:");
+    expect(fproc).toContain("Qt.callLater(root.pumpFileSend)");
+    expect(fproc).toContain("onRunningChanged:");
+    const pump = source("pumpFileSend", "function copyText");
+    expect(pump).toContain("root.fileSendChat");
+    expect(pump).not.toContain("root.sendChat");
+  });
+
+  test("ContactReview clears stale savingHandle/selectedCard on reopen and resetToList", () => {
+    const reviewQml = readFileSync(new URL("./ContactReview.qml", import.meta.url), "utf8");
+    const reviewFn = reviewQml.slice(reviewQml.indexOf("function review("), reviewQml.indexOf("function scan("));
+    expect(reviewFn).toContain("selectedCard = null");
+    expect(reviewFn).toContain('savingHandle = ""');
+    const resetFn = qmlFunction("resetToList");
+    expect(resetFn).toContain("contactReview.selectedCard = null");
+    expect(resetFn).toContain('contactReview.savingHandle = ""');
+  });
+
+  test("openableMime delegates to MessageActions allowlist and blocks .bin fallbacks", () => {
+    expect(qmlFunction("openableMime")).toContain("MessageActions.openableMime(m)");
+    expect(panel).toContain('!String(d.path || "").endsWith(".bin") && root.openableMime(d.renderMime || root.fetchJobMime)');
   });
 });
 

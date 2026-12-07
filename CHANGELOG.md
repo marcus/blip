@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.8.1
+
+- Close long-lived Mac SSH sessions when the Linux watcher or bridge daemon stops. Retire orphaned daemons on the next request (#175, #176).
+- Support group Tapbacks and refresh reactions in open conversations. Use the fork's reaction badges on links, media, and text.
+- Offer FaceTime Web Links from the conversation header with `facetime=on`. Open incoming FaceTime links in a dedicated browser window.
+- Preserve group aliases during read sync and keep Mark All as Read retries from clearing newer unread messages.
+- Protect link previews from DNS rebinding, narrow the attachment MIME allowlist, and scope clipboard draft cleanup to draft files.
+- Improve multi-file sends, peek handling, and keyboard navigation. Explain when a Mac Automation prompt is blocking a send.
+
 ## 2.8.0 — Read sync and Mac bridge fixes
 
 - Run read pushes in a separate worker so a slow Mac action leaves polling responsive (#171). Show queued updates as an expandable sidebar indicator (#168).

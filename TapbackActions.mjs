@@ -4006,17 +4006,22 @@ function tapbacksOn(conf) {
 function repliesOn(conf) {
   return confOn(conf, "replies");
 }
-function confOn(conf, key) {
+function confValue(conf, key) {
   let v = "";
+  const want = String(key || "").toLowerCase();
   for (const raw of String(conf || "").split(`
 `)) {
     const line = raw.replace(/#.*/, "").replace(/\s+/g, "");
     const eq = line.indexOf("=");
-    if (eq < 0 || line.slice(0, eq) !== key)
+    if (eq < 0 || line.slice(0, eq).toLowerCase() !== want)
       continue;
     v = line.slice(eq + 1).replace(/^"/, "").replace(/"$/, "").replace(/^'/, "").replace(/'$/, "");
   }
-  return ["on", "yes", "true", "1"].includes(v.toLowerCase());
+  return v;
+}
+function confOn(conf, key) {
+  const v = confValue(conf, key).toLowerCase();
+  return v === "on" || v === "yes" || v === "true" || v === "1";
 }
 var LINK = /:\/\/|\bwww\./i;
 function tapbackKind(emoji) {
@@ -4037,8 +4042,8 @@ function myTapback(message) {
   }
   return "";
 }
-function canTapback(message, group) {
-  if (!message || group)
+function canTapback(message, _group = false) {
+  if (!message)
     return false;
   if (!String(message.guid || ""))
     return false;
@@ -4163,7 +4168,7 @@ function tapbackRequest(guid, kind, current) {
     stdin: JSON.stringify({ emoji: kind.slice(6), name: EMOJI_NAMES.get(kind.slice(6)) || "" })
   };
 }
-var SETTLE_TRIES = 8;
+var SETTLE_TRIES = 20;
 function pendingTapback(chat, guid, kind, current) {
   return { chat, guid, kind, remove: current === kind, done: false, tries: 0 };
 }
@@ -4209,6 +4214,8 @@ export {
   TAPBACKS,
   TAPBACK_NOT_STARTED,
   canTapback,
+  confOn,
+  confValue,
   emojiKind,
   initialTapbackCursor,
   moveTapbackCursor,

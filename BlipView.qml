@@ -5,6 +5,7 @@ import "MessageActions.mjs" as MessageActions
 import "SourceId.mjs" as SourceId
 import "TapbackActions.mjs" as TapbackActions
 import "Notices.mjs" as Notices
+import "FaceTimeActions.mjs" as FaceTimeActions
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -534,8 +535,11 @@ FocusScope {
   property var sendQueue: []
   // Files still to ship for the send in flight: one part per file, in order.
   // The caption rides the FIRST part only — repeating it on each would post
-  // the same sentence five times.
+  // the same sentence five times. Keep fileSendChat/fileSendText separate
+  // from sendChat/sendText so concurrent text and file sends never clobber.
   property var fileQueue: []
+  property string fileSendChat: ""
+  property string fileSendText: ""
   property string sendCaption: ""
   // The service is captured when the batch STARTS, never re-read per part:
   // root.active can change under a multi-part send, and a later part must not
@@ -574,10 +578,12 @@ FocusScope {
 
   readonly property bool contactsOpen: contactReview.opened
   readonly property bool inThread: active !== null && !contactReview.opened
-  // last_ts of the open conversation as of its last load — the push watcher
-  // refreshes the thread list, and when OUR thread advances, the bubbles
+  // last_ts and activity_ts of the open conversation as of its last load — the
+  // push watcher and polls refresh the thread list, and when OUR thread advances
+  // (including a tapback/sticker that leaves last_ts unchanged), the bubbles
   // reload themselves. The guard makes unchanged refreshes free.
   property string activeLastTs: ""
+  property string activeActivityTs: ""
   onThreadsChanged: {
     // LIST view: a rebuilt Repeater collapses contentHeight for a frame and
     // StopAtBounds clamps contentY to 0 — the reader's place in a long list
@@ -597,8 +603,10 @@ FocusScope {
     for (var i = 0; i < threads.length; i++) {
       var t = threads[i]
       if (String(t.chat) !== String(active.chat)) continue
-      if (String(t.last_ts) !== activeLastTs) {
+      var curActivity = String(t.activity_ts || t.last_ts || "")
+      if (String(t.last_ts) !== activeLastTs || curActivity !== activeActivityTs) {
         activeLastTs = String(t.last_ts)
+        activeActivityTs = curActivity
         active = t              // fresher name/guid too (a group can BECOME sendable)
         // The push ping usually started this exact load already — don't
         // stack a second one behind it.
@@ -662,6 +670,8 @@ FocusScope {
     peekTimer.stop()
     peeking = false
     active = null
+    activeLastTs = ""
+    activeActivityTs = ""
     bubbles = []
     note = ""
     loading = false
@@ -677,6 +687,8 @@ FocusScope {
   /** Back to the list view, scrolled to top — the host calls this on open. */
   function resetToList() {
     clearThread()
+    contactReview.selectedCard = null
+    contactReview.savingHandle = ""
     contactReview.opened = false
     cursor = -1
     composeField.text = ""
@@ -722,8 +734,9 @@ FocusScope {
     // is no longer on screen. Found by driving the live panel, 2026-09-07.
     closeShare()
     // Enter on the row already peeked commits it (the compose field's focus
-    // handler marks it read) without reloading what is on screen.
-    if (!(peeking && isShowing(t))) { peeking = false; showThread(t) }
+    // handler marks it read) without reloading what is on screen — unless the
+    // peeked load failed, in which case reload it.
+    if (!(peeking && isShowing(t) && (rendered || loading))) { peeking = false; showThread(t) }
     Qt.callLater(function() { composeField.forceActiveFocus() })
   }
   /** peekTimer fired (split view only): show the cursor row's thread the way
@@ -737,13 +750,21 @@ FocusScope {
   function commitPeek() {
     if (!peeking) return
     peeking = false
-    // A load still running marks it on completion (peeking is false by then).
-    if (!loading) markRead(String(active.chat), seenTs)
+    // A load still running marks it on completion (peeking is false by then);
+    // a failed load (!rendered) must never mark unread messages read unseen.
+    if (!loading && rendered) markRead(String(active.chat), seenTs)
   }
   /** The one gate for "this thread was looked at": a surface that marks read,
    *  and not a thread merely peeked. */
   function markRead(chat, seen, act) {
     if (hostWidget && readActive && !peeking) hostWidget.markThreadRead(chat, seen, act)
+  }
+  /** Explicit "Mark as Read" from the conversation context menu: marks ONLY
+   *  that row and clears peeking only if that same row is the one peeked. */
+  function markContextRead(t) {
+    if (!t) return
+    if (isShowing(t)) peeking = false
+    if (hostWidget) hostWidget.markThreadRead(String(t.chat), String(t.last_ts || ""), isDmChat(t) ? "read" : "")
   }
   function showThread(t) {
     messageMenu.close()
@@ -751,6 +772,7 @@ FocusScope {
     if (root.pendingTapback && root.pendingTapback.done) root.pendingTapback = null
     active = t
     activeLastTs = String(t.last_ts || "")
+    activeActivityTs = String(t.activity_ts || t.last_ts || "")
     bubbles = []
     bubblesJson = ""
     rendered = false
@@ -761,6 +783,8 @@ FocusScope {
     // a tapback that failed while you were elsewhere, or with Blip closed, is said where it was sent
     var failed = hostWidget ? hostWidget.takeTapbackFailure(String(t.chat)) : ""
     if (failed !== "") note = failed
+    var ftFailed = hostWidget ? hostWidget.takeFaceTimeFailure(String(t.chat)) : ""
+    if (ftFailed !== "" && note === "") note = ftFailed
     loading = true
     composeField.text = drafts[String(t.chat)] || ""   // this conversation's unsent text
     composeField.cursorPosition = composeField.length
@@ -1047,10 +1071,12 @@ FocusScope {
    *  Mirrors isAnimatedMime() in fetch.ts; keep the two in step. */
   function isAnimatedMime(m) { return String(m || "").toLowerCase() === "image/gif" }
   function linkHost(u) { var m = /^https?:\/\/([^/?#]+)/i.exec(String(u || "")); return (m ? m[1] : String(u || "")).replace(/^www\./, "").toLowerCase() }
-  /** Only http(s) ever reaches xdg-open from a card (thread.ts filters too). */
+  /** Only http(s) ever reaches xdg-open from a card (thread.ts filters too).
+   *  Incoming facetime.apple.com join links launch in Blip's standalone app window. */
   function openLink(u) {
     u = String(u || "")
     if (!/^https?:\/\//i.test(u)) return
+    if (FaceTimeActions.isFaceTimeUrl(u) && hostWidget && hostWidget.openFaceTimeLink(u)) return
     // Open, then FOCUS the default browser's window: Omarchy sets
     // focus_on_activate=false (no focus stealing), so a new tab in an existing
     // browser on another workspace is invisible — "clicking links does
@@ -1292,13 +1318,10 @@ FocusScope {
   }
   Component.onDestruction: root.stopAudio()
 
-  /** Only media/documents are handed to xdg-open. Anything a sender could
-   *  make executable (scripts, .desktop, unknown blobs) is saved and named,
-   *  never launched (Codex audit #10). */
+  /** Only safe allowlisted media/documents are handed to xdg-open (never .bin
+   *  fallbacks or SVG). Shares the exact list with MessageActions.saveableMime. */
   function openableMime(m) {
-    m = String(m || "").toLowerCase()
-    return m.indexOf("image/") === 0 || m.indexOf("video/") === 0 || m.indexOf("audio/") === 0 ||
-           m === "application/pdf" || m === "text/plain" || m === "text/vcard" || m === "text/calendar"
+    return MessageActions.openableMime(m)
   }
 
   /** action: "" = just cache it, "open" = xdg-open when it lands, "copy" =
@@ -1443,7 +1466,7 @@ FocusScope {
 
   function clearAttachments() {
     root.attachDrafts = []
-    root.fileQueue = []
+    if (!fileSendProc.running && !fileSendProc.continueBatch) root.fileQueue = []
   }
 
   property string attachmentPickerChat: ""
@@ -1757,7 +1780,7 @@ FocusScope {
   function pushReload() {
     if (!inThread || !surfaceOpen) return
     if (!flick.stick) { pushPending = true; return }
-    if (threadProc.running && pendingThreadChat !== "") return
+    if (threadProc.running && pendingThreadChat === String(active.chat)) return
     pinToBottom = true
     requestThreadLoad(String(active.chat))
   }
@@ -1836,18 +1859,18 @@ FocusScope {
     }
 
     if (root.attachCount > 0) {
-      if (sendProc.running || fileSendProc.running) {
+      if (sendProc.running || fileSendProc.running || fileSendProc.continueBatch) {
         note = "a message is already sending"
         return
       }
-      sendChat = String(root.active.chat)
-      sendText = text
+      root.fileSendChat = String(root.active.chat)
+      root.fileSendText = text
       // One part per file, in the order they were queued; the caption goes
       // with the first only. fileSendProc is a single Process, so they ship
-      // strictly one at a time — pumpFileSend() starts the next as each lands.
+      // strictly one at a time — onExited pumps the next part via Qt.callLater.
       root.fileQueue = root.attachDrafts.map(function(d) { return d.path })
       root.sendCaption = trimmed
-      root.sendService = root.sendServiceFor(root.sendChat)
+      root.sendService = root.sendServiceFor(root.fileSendChat)
       pumpFileSend()
       return
     }
@@ -1976,9 +1999,14 @@ FocusScope {
     root.fileQueue = root.fileQueue.slice(1)
     root.sendDraftPath = path
     var left = root.fileQueue.length
-    root.note = left > 0 ? "sending… (" + (left + 1) + " left)" : "sending…"
+    if (root.inThread && String(root.active.chat) === root.fileSendChat) {
+      root.note = left > 0 ? "sending… (" + (left + 1) + " left)" : "sending…"
+    }
     // send-file.ts owns target resolution (group guid or DM handle).
-    fileSendProc.command = ["bun", root.sendFileScript, root.sendChat, path, "--caption-stdin"]
+    fileSendProc.sawResult = false
+    fileSendProc.sawExit = false
+    fileSendProc.continueBatch = false
+    fileSendProc.command = ["bun", root.sendFileScript, root.fileSendChat, path, "--caption-stdin"]
       .concat(root.sendService !== "" ? ["--service", root.sendService] : [])
     fileSendProc.stdinEnabled = true
     fileSendProc.running = true
@@ -2096,7 +2124,10 @@ FocusScope {
             if (j === root.bubblesJson) {
               // Nothing changed — do NOT rebuild the Repeater (a rebuild
               // resets scroll and re-decodes every image). Push pings mostly
-              // produce identical content; this makes them free.
+              // produce identical content; this makes them free. Clear
+              // pinToBottom so a later image decode never yanks a reader who
+              // scrolled up after this no-op reload.
+              root.pinToBottom = false
               root.rendered = true
               root.seenTs = seen
               root.markRead(root.threadRunningChat, seen)
@@ -2184,7 +2215,7 @@ FocusScope {
     target: root.hostWidget
     function onReplyPendingChanged() { root.pendingRevision++ }
     function onReplyExited(job, code, reason) {
-      if (root.inThread && String(root.active.chat) === job.chat) {
+      if (root.surfaceOpen && root.inThread && String(root.active.chat) === job.chat) {
         root.note = reason
         if (SendState.replyCanRestore(code) && composeField.text === "") {
           composeField.text = job.text
@@ -2200,11 +2231,24 @@ FocusScope {
         else if (root.pendingTapback) {
           root.pendingTapback = Object.assign({}, root.pendingTapback, { done: true })
           // the tool saw the row in chat.db before it exited: load now, not after reloadTimer
-          root.requestThreadLoad(chat)
+          if (root.surfaceOpen) root.requestThreadLoad(chat)
         }
       } else {
         root.pendingTapback = null
-        if (root.active && String(root.active.chat) === chat) root.note = root.hostWidget.takeTapbackFailure(chat)
+        if (root.surfaceOpen && root.inThread && root.active && String(root.active.chat) === chat) {
+          var why = root.hostWidget.takeTapbackFailure(chat)
+          if (why !== "") root.note = why
+        }
+      }
+    }
+    function onFacetimeUpdated(chat, phase, ok) {
+      if (ok) {
+        if (phase === "opening" && root.surfaceOpen && root.inThread && root.active && String(root.active.chat) === chat) {
+          root.requestThreadLoad(chat)
+        }
+      } else if (root.surfaceOpen && root.inThread && root.active && String(root.active.chat) === chat) {
+        var ftWhy = root.hostWidget.takeFaceTimeFailure(chat)
+        if (ftWhy !== "") root.note = ftWhy
       }
     }
   }
@@ -2257,7 +2301,7 @@ FocusScope {
               if (d.audio && d.audio.externalDemuxer)
                 root.playExternalAudio(d.audio.externalDemuxer, String(d.path || ""))
               else root.note = "Audio format unavailable — right-click to save"
-            } else if (root.openableMime(root.fetchJobMime)) {
+            } else if (!String(d.path || "").endsWith(".bin") && root.openableMime(d.renderMime || root.fetchJobMime)) {
               Quickshell.execDetached(["xdg-open", String(d.url || "")])
             } else {
               root.note = "saved, not opened (" + (root.fetchJobMime || "unknown type") + "): " + String(d.path || "")
@@ -2326,9 +2370,13 @@ FocusScope {
   // File send via send-file.ts (target resolution + stdin transfer live there).
   Process {
     id: fileSendProc
+    property bool sawResult: false
+    property bool sawExit: false
+    property bool continueBatch: false
     stdout: StdioCollector {
       onStreamFinished: {
-        var belongsHere = root.inThread && String(root.active.chat) === root.sendChat
+        fileSendProc.sawResult = true
+        var belongsHere = root.inThread && String(root.active.chat) === root.fileSendChat
         var ok = false, err = "file send failed"
         try {
           var d = JSON.parse(text.trim())
@@ -2340,17 +2388,19 @@ FocusScope {
           // queued another file while this one was in flight.
           root.removeAttachment(root.sendDraftPath)
           root.sendDraftPath = ""
-          root.reloadChat = root.sendChat
+          root.reloadChat = root.fileSendChat
           reloadTimer.restart()
           if (root.fileQueue.length > 0) {
-            // More parts to go: keep sendChat/sendText, do NOT clear the
-            // field or hand focus back mid-batch.
-            root.pumpFileSend()
+            // More parts to go: keep fileSendChat/fileSendText, do NOT clear the
+            // field or hand focus back mid-batch. Pump from onExited once the
+            // process actually finishes (or immediately if onExited ran first).
+            if (fileSendProc.running) fileSendProc.continueBatch = true
+            else Qt.callLater(root.pumpFileSend)
             return
           }
           if (belongsHere) {
             root.note = ""
-            if (composeField.text === root.sendText) composeField.text = ""
+            if (composeField.text === root.fileSendText) composeField.text = ""
           }
         } else if (belongsHere) {
           // Stop the batch: the parts still queued stay attached, so the user
@@ -2360,12 +2410,62 @@ FocusScope {
           root.fileQueue = []
           root.sendDraftPath = ""
         }
+        fileSendProc.continueBatch = false
         root.fileQueue = []
+        root.sendDraftPath = ""
         root.sendCaption = ""
         root.sendService = ""
-        root.sendChat = ""
-        root.sendText = ""
+        root.fileSendChat = ""
+        root.fileSendText = ""
         if (belongsHere) composeField.forceActiveFocus()
+      }
+    }
+    onExited: function(code, status) {
+      fileSendProc.sawExit = true
+      if (fileSendProc.continueBatch) {
+        fileSendProc.continueBatch = false
+        Qt.callLater(root.pumpFileSend)
+        return
+      }
+      Qt.callLater(function() {
+        if (fileSendProc.sawResult) {
+          if (fileSendProc.continueBatch) {
+            fileSendProc.continueBatch = false
+            root.pumpFileSend()
+          }
+          return
+        }
+        if (root.fileSendChat === "" && root.fileQueue.length === 0) return
+        var belongsHere = root.inThread && String(root.active.chat) === root.fileSendChat
+        if (belongsHere) {
+          var left = root.fileQueue.length
+          var err = "file send failed (exit " + code + ")"
+          root.note = left > 0 ? err + " — " + (left + 1) + " still attached" : err
+        }
+        root.fileQueue = []
+        root.sendDraftPath = ""
+        root.sendCaption = ""
+        root.sendService = ""
+        root.fileSendChat = ""
+        root.fileSendText = ""
+        if (belongsHere) composeField.forceActiveFocus()
+      })
+    }
+    onRunningChanged: {
+      if (!running && !fileSendProc.sawExit && root.fileSendChat !== "") {
+        Qt.callLater(function() {
+          if (fileSendProc.running || fileSendProc.sawExit || fileSendProc.sawResult) return
+          if (root.fileSendChat === "" && root.fileQueue.length === 0) return
+          var belongsHere = root.inThread && String(root.active.chat) === root.fileSendChat
+          if (belongsHere) root.note = "file send failed — could not start helper"
+          fileSendProc.continueBatch = false
+          root.fileQueue = []
+          root.sendDraftPath = ""
+          root.sendCaption = ""
+          root.sendService = ""
+          root.fileSendChat = ""
+          root.fileSendText = ""
+        })
       }
     }
   }
@@ -2641,12 +2741,14 @@ FocusScope {
     return false
   }
   function catchNavText(text) {
-    if (contactReview.opened) return false
+    if (contactReview.opened || emojiPopup.visible || messageMenu.visible || contactMenu.visible || shareUrl !== "")
+      return false
     var jump = text === "/" || text === "n" || text === "N"
       || text === "u" || text === "U"
       || (text >= "1" && text <= "9")
     if (!jump) return false
     if (searchField.activeFocus || newField.activeFocus || bubbleFocused || root.focusedAudio !== null || root.focusedReaction !== null || root.actionFocused) return false
+    if ((text === "u" || text === "U") && composeField.activeFocus) return false
     if (composeField.activeFocus && (composeField.text.length > 0 || root.attachCount > 0))
       return false
     return handleTextKey(text) === true
@@ -3578,7 +3680,7 @@ FocusScope {
           Column {
             anchors.centerIn: parent
             spacing: Style.space(4)
-            width: Math.max(1, parent.width - Style.space(120))
+            width: Math.max(1, parent.width - Style.space(facetimeButton.visible ? 190 : 120))
             ConversationAvatar {
               anchors.horizontalCenter: parent.horizontalCenter
               visible: root.inThread
@@ -3626,6 +3728,33 @@ FocusScope {
             }
           }
           ComposerButton {
+            id: facetimeButton
+            objectName: "blipFaceTimeButton"
+            visible: root.inThread && root.facetimeOn && FaceTimeActions.canStartFaceTime(root.active, root.online, root.isSendable(root.active))
+            anchors.right: conversationActions.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            fill: root.backgroundUrl !== "" ? Qt.alpha(appearance.background, 0.76) : Qt.alpha(root.foreground, 0.10)
+            tooltipText: root.facetimeRunning
+              ? (FaceTimeActions.facetimeStatusLabel(root.facetimePhase) || "FaceTime active") + " · click to end"
+              : "Start FaceTime video call"
+            Accessible.name: root.facetimeRunning ? "End FaceTime call" : "Start FaceTime call"
+            foreground: root.foreground
+            accent: root.facetimeRunning ? root.urgent : root.accent
+            motionDuration: Style.duration(120)
+            onClicked: root.startOrStopFaceTime()
+            contentItem: Item {
+              Image {
+                anchors.centerIn: parent
+                width: Style.space(18)
+                height: width
+                sourceSize: Qt.size(width * 2, height * 2)
+                source: root.menuIcon(root.facetimeRunning ? "facetime-active" : "facetime")
+                fillMode: Image.PreserveAspectFit
+              }
+            }
+          }
+          ComposerButton {
             id: conversationActions
             objectName: "blipConversationActions"
             visible: root.inThread
@@ -3643,6 +3772,49 @@ FocusScope {
           }
         }
 
+        Rectangle {
+          id: facetimeBanner
+          objectName: "blipFaceTimeBanner"
+          Layout.fillWidth: true
+          visible: root.facetimeRunning && FaceTimeActions.facetimeStatusLabel(root.facetimePhase) !== ""
+          implicitHeight: visible ? facetimeBannerRow.implicitHeight + Style.space(10) : 0
+          radius: Style.space(8)
+          color: Qt.alpha("#34D399", 0.14)
+          border.width: 1
+          border.color: Qt.alpha("#34D399", 0.35)
+          RowLayout {
+            id: facetimeBannerRow
+            anchors.fill: parent
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(8)
+            spacing: Style.space(8)
+            Image {
+              source: root.menuIcon("facetime-active")
+              sourceSize: Qt.size(28, 28)
+              width: Style.space(14)
+              height: Style.space(14)
+              fillMode: Image.PreserveAspectFit
+            }
+            Text {
+              Layout.fillWidth: true
+              text: FaceTimeActions.facetimeStatusLabel(root.facetimePhase)
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: root.fontBodySmall
+              elide: Text.ElideRight
+            }
+            PanelActionButton {
+              iconText: "✕"
+              tooltipText: "End FaceTime call"
+              Accessible.name: "End FaceTime call"
+              foreground: root.foreground
+              hoverColor: root.urgent
+              fontFamily: root.fontFamily
+              onClicked: if (root.hostWidget) root.hostWidget.stopFaceTime()
+            }
+          }
+        }
 
         // ---------------------------------------------------- scroll body
         Flickable {
@@ -3658,7 +3830,13 @@ FocusScope {
           // selecting text in a bubble is; a slightly-moving click on a link
           // became a flick instead of an activation.
           interactive: false
-          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+          ScrollBar.vertical: ScrollBar {
+            policy: ScrollBar.AsNeeded
+            onPressedChanged: {
+              if (pressed) { flick.stick = false; root.pinToBottom = false }
+              else flick.stick = flick.atYEnd
+            }
+          }
           // stick-to-bottom (BlueFerry's pattern): once pinned, KEEP the
           // view at the bottom through late content growth — async images
           // finishing their decode were pushing the newest bubble below
@@ -3932,8 +4110,8 @@ FocusScope {
                         convGlide.shift(d)
                     }
                     readonly property string attId: String(modelData.id || "")
-                    // the pill lands here when the message has no text bubble to carry it
-                    readonly property bool pillHere: index === 0 && String(bubbleRow.modelData.text || "") === ""
+                    // the pill lands here when neither the text bubble nor link card carries it
+                    readonly property bool pillHere: index === 0 && !textBubbleRow.visible && !linkRow.visible
                                                      && bubbleRow.hasReactions
                     // undefined = not fetched, "" = failed, else file:// url
                     readonly property var fileUrl: root.attFiles[chipRow.attId]
@@ -4166,11 +4344,13 @@ FocusScope {
                   // fetched for the bare URL in this message.
                   readonly property string bareUrl: modelData.link ? "" : root.firstUrl(modelData.text)
                   readonly property var fetched: bareUrl !== "" ? root.linkCards[bareUrl] : null
+                  // URL-only messages hide textBubbleRow, so the link card carries the pill.
+                  readonly property bool pillHere: !textBubbleRow.visible && bubbleRow.hasReactions
                   Component.onCompleted: if (bareUrl !== "") root.requestPreview(bareUrl)
                   onBareUrlChanged: if (bareUrl !== "") root.requestPreview(bareUrl)
                   visible: !modelData.retracted && (!!modelData.link || !!fetched)
                   Layout.fillWidth: true
-                  Layout.topMargin: (modelData.groupStart ? Style.space(6) : 0) + (!textBubbleRow.visible && bubbleRow.hasReactions ? Style.space(26) : 0)
+                  Layout.topMargin: (modelData.groupStart ? Style.space(6) : 0) + (linkRow.pillHere ? Style.space(26) : 0)
                   spacing: 0
                   // same anchoring as the chips: a card image completing ABOVE
                   // the viewport must not shove the reader's position.
@@ -4185,85 +4365,91 @@ FocusScope {
                       convGlide.shift(d)
                   }
                   Item { Layout.fillWidth: true; visible: bubbleRow.mine }
-                  Rectangle {
-                    id: linkCard
-                    readonly property var link: modelData.link || linkRow.fetched || ({})
-                    // Apple's preview is an attachment id fetched over ssh;
-                    // ours is already a file on disk.
-                    readonly property string imgUrl: modelData.link
-                      ? (link.image_id ? String(root.attFiles[String(link.image_id)] || "") : "")
-                      : String((linkRow.fetched && linkRow.fetched.image) || "")
+                  // Keep the reaction badge outside the clipped link artwork.
+                  Item {
+                    id: linkCardWrap
                     Layout.preferredWidth: Math.min(Math.round(content.width * 0.62), Style.space(380))
                     Layout.preferredHeight: linkCol.implicitHeight
-                    radius: Style.space(14)
-                    color: bubbleRow.mine ? root.mineFill : root.theirsFill
-                    TapbackPill { visible: !textBubbleRow.visible && bubbleRow.hasReactions; mine: bubbleRow.mine; tapbacks: bubbleRow.shownTapbacks; stickers: bubbleRow.shownReactionStickers; message: bubbleRow.modelData; playing: root.surfaceOpen && bubbleRow.y + bubbleRow.height >= flick.contentY && bubbleRow.y <= flick.contentY + flick.height }
-                    ColumnLayout {
-                      id: linkCol
-                      width: parent.width
-                      spacing: 0
-                      Image {
-                        id: linkImage
-                        visible: linkCard.imgUrl !== "" && status === Image.Ready
-                        Layout.fillWidth: true
-                        // Link artwork is often portrait or square. Preserve
-                        // its natural aspect ratio instead of clipping every
-                        // preview to the old shallow 220-unit banner.
-                        Layout.preferredHeight: visible && implicitWidth > 0
-                          ? Math.min(Style.space(480), Math.round(linkCard.width * implicitHeight / implicitWidth))
-                          : 0
-                        source: linkCard.imgUrl
-                        asynchronous: true
-                        fillMode: Image.PreserveAspectFit
-                        autoTransform: true
-                        sourceSize.width: 960
-                        sourceSize.height: 960
-                      }
+                    Rectangle {
+                      id: linkCard
+                      anchors.fill: parent
+                      clip: true
+                      readonly property var link: modelData.link || linkRow.fetched || ({})
+                      // Apple's preview is an attachment id fetched over ssh;
+                      // ours is already a file on disk.
+                      readonly property string imgUrl: modelData.link
+                        ? (link.image_id ? String(root.attFiles[String(link.image_id)] || "") : "")
+                        : String((linkRow.fetched && linkRow.fetched.image) || "")
+                      radius: Style.space(14)
+                      color: bubbleRow.mine ? root.mineFill : root.theirsFill
                       ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.margins: Style.space(10)
-                        spacing: Style.space(2)
-                        Text {
+                        id: linkCol
+                        width: parent.width
+                        spacing: 0
+                        Image {
+                          id: linkImage
+                          visible: linkCard.imgUrl !== "" && status === Image.Ready
                           Layout.fillWidth: true
-                          visible: text !== ""
-                          text: String(linkCard.link.title || "")
-                          textFormat: Text.PlainText
-                          wrapMode: Text.Wrap
-                          maximumLineCount: 2
-                          elide: Text.ElideRight
-                          color: bubbleRow.mine ? root.mineText : root.theirsText
-                          font.family: root.fontFamily
-                          font.pixelSize: root.fontBodySmall
-                          font.bold: true
+                          // Link artwork is often portrait or square. Preserve
+                          // its natural aspect ratio instead of clipping every
+                          // preview to the old shallow 220-unit banner.
+                          Layout.preferredHeight: visible && implicitWidth > 0
+                            ? Math.min(Style.space(480), Math.round(linkCard.width * implicitHeight / implicitWidth))
+                            : 0
+                          source: linkCard.imgUrl
+                          asynchronous: true
+                          fillMode: Image.PreserveAspectFit
+                          autoTransform: true
+                          sourceSize.width: 960
+                          sourceSize.height: 960
                         }
-                        Text {
+                        ColumnLayout {
                           Layout.fillWidth: true
-                          visible: text !== ""
-                          text: String(linkCard.link.summary || "")
-                          textFormat: Text.PlainText
-                          wrapMode: Text.Wrap
-                          maximumLineCount: 2
-                          elide: Text.ElideRight
-                          color: bubbleRow.mine ? root.mineText : root.theirsText
-                          opacity: 0.85
-                          font.family: root.fontFamily
-                          font.pixelSize: root.fontCaption
-                        }
-                        Text {
-                          Layout.fillWidth: true
-                          text: root.linkHost(String(linkCard.link.url || ""))
-                          textFormat: Text.PlainText
-                          elide: Text.ElideRight
-                          color: bubbleRow.mine ? root.mineText : root.theirsText
-                          opacity: 0.6
-                          font.family: root.fontFamily
-                          font.pixelSize: root.fontCaption
+                          Layout.margins: Style.space(10)
+                          spacing: Style.space(2)
+                          Text {
+                            Layout.fillWidth: true
+                            visible: text !== ""
+                            text: String(linkCard.link.title || "")
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            color: bubbleRow.mine ? root.mineText : root.theirsText
+                            font.family: root.fontFamily
+                            font.pixelSize: root.fontBodySmall
+                            font.bold: true
+                          }
+                          Text {
+                            Layout.fillWidth: true
+                            visible: text !== ""
+                            text: String(linkCard.link.summary || "")
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            color: bubbleRow.mine ? root.mineText : root.theirsText
+                            opacity: 0.85
+                            font.family: root.fontFamily
+                            font.pixelSize: root.fontCaption
+                          }
+                          Text {
+                            Layout.fillWidth: true
+                            text: root.linkHost(String(linkCard.link.url || ""))
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            color: bubbleRow.mine ? root.mineText : root.theirsText
+                            opacity: 0.6
+                            font.family: root.fontFamily
+                            font.pixelSize: root.fontCaption
+                          }
                         }
                       }
+                      HoverHandler { cursorShape: Qt.PointingHandCursor }
+                      TapHandler { onTapped: root.openLink(String(linkCard.link.url || "")) }
+                      TapHandler { acceptedButtons: Qt.RightButton; onTapped: root.openMessageMenu(modelData, String(linkCard.link.url || "")) }
                     }
-                    HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    TapHandler { onTapped: root.openLink(String(linkCard.link.url || "")) }
-                    TapHandler { acceptedButtons: Qt.RightButton; onTapped: root.openMessageMenu(modelData, String(linkCard.link.url || "")) }
+                    TapbackPill { visible: linkRow.pillHere; mine: bubbleRow.mine; tapbacks: bubbleRow.shownTapbacks; stickers: bubbleRow.shownReactionStickers; message: bubbleRow.modelData; playing: root.surfaceOpen && bubbleRow.y + bubbleRow.height >= flick.contentY && bubbleRow.y <= flick.contentY + flick.height }
                   }
                   Item { Layout.fillWidth: true; visible: !bubbleRow.mine }
                 }
@@ -4397,7 +4583,7 @@ FocusScope {
                     Layout.rightMargin: bubbleRow.mine ? Style.space(6) : 0
                     Layout.leftMargin: bubbleRow.mine ? 0 : Style.space(6)
                     Layout.maximumWidth: Math.max(1, content.width * 0.78)
-                    wrapMode: Text.WrapAnywhere
+                    wrapMode: Text.Wrap
                     text: [modelData.failed === true ? (modelData.failureReason === "Check Messages before sending again" ? "⚠ Delivery unconfirmed" : "⚠ Not Delivered") : "",
                            modelData.failed === true ? String(modelData.failureReason || "")
                              : modelData.scheduled === true ? "Scheduled for " + String(modelData.scheduledFor || "")
@@ -4987,6 +5173,22 @@ FocusScope {
   // drawn at once, dimmed, as pendingTapback, until a thread load shows what
   // chat.db says; a failure takes it away and is said once on the status line.
   // One at a time: the menu's row is busy until then.
+  readonly property bool facetimeOn: hostWidget ? hostWidget.facetime === true : false
+  readonly property bool facetimeRunning: hostWidget ? hostWidget.facetimeRunning === true : false
+  readonly property string facetimePhase: hostWidget ? String(hostWidget.facetimePhase || "") : ""
+  function startOrStopFaceTime() {
+    if (!hostWidget) return
+    if (root.facetimeRunning) { hostWidget.stopFaceTime(); return }
+    if (!root.facetimeOn || !FaceTimeActions.canStartFaceTime(root.active, root.online, root.isSendable(root.active))) return
+    var chat = String(root.active.chat)
+    var target = root.activeIsGroup ? ["--chat-id", String(root.active.guid)] : ["--to", chat]
+    var svc = root.sendServiceFor(chat)
+    if (svc !== "") target = target.concat(["--service", svc])
+    if (root.note.indexOf("facetime: ") === 0) root.note = ""
+    hostWidget.takeFaceTimeFailure(chat)
+    hostWidget.startFaceTime(chat, target)
+  }
+
   readonly property bool tapbacksOn: hostWidget ? hostWidget.tapbacks === true : false
   property var pendingTapback: null
   readonly property bool tapbacksBusy: (hostWidget ? hostWidget.tapbackRunning === true : false) || pendingTapback !== null
@@ -5170,12 +5372,7 @@ FocusScope {
       height: visible ? implicitHeight : 0
       text: "Mark as Read"
       icon.source: root.menuIcon("read")
-      onTriggered: {
-        var t = root.contactContext
-        if (!t) return
-        root.peeking = false
-        root.markRead(String(t.chat), String(t.last_ts || ""), root.isDmChat(t) ? "read" : "")
-      }
+      onTriggered: if (root.contactContext) root.markContextRead(root.contactContext)
     }
     // Upstream's "mark all read" link, kept as a menu item: clears local
     // marks and, unless push_read=off, marks the Mac's conversations read.
